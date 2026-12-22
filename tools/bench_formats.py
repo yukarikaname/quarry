@@ -172,12 +172,12 @@ TARGETS = [
         [("spirv-dis", ["spirv-dis", None])],
     ),
     (
-        "WASM benchmark.wasm (33KB)",
-        corpus("benchmark.wasm"),
+        "WASM ffmpeg.wasm (30MB, SIMD+atomics)",
+        corpus("ffmpeg.wasm"),
         "select count(*) from wasm_functions",
         ["wasm_functions", "wasm_exports"],
         [("functions", "select count(*) from wasm_functions")],
-        [("wasm2wat", ["wasm2wat", None])],
+        [("wasm2wat", ["wasm2wat", "--enable-threads", None])],
     ),
     (
         "DEX classes.dex (9.8MB)",
@@ -206,9 +206,9 @@ TARGETS = [
         ],
     ),
     (
-        "JVM android.jar (43MB, 15k entries)",
+        "JVM android.jar (43MB, 6.4k classes)",
         resolve_android_jar(),
-        "select count(*) from jvm_methods",
+        "select count(*) from jvm_classes",
         ["jvm_classes", "jvm_methods", "jvm_fields"],
         [("methods", "select count(*) from jvm_methods")],
         [],

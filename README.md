@@ -132,10 +132,10 @@ latency and peak RSS; corpus and tool paths come from the environment
 
 | Input | quarry cold | Reference tool | Result |
 |---|---|---|---|
-| WASM benchmark.wasm (33 KB) | 2.0 ms | wasm2wat 3.9 ms | 2.0x |
+| WASM ffmpeg.wasm (30 MB, SIMD+atomics) | 320 ms | wasm2wat 2176 ms | 6.8x |
 | Vulkan shader benchmark-large.spv (1.2 MB) | 2.8 ms | spirv-dis 32.2 ms | 11.5x |
 | Newtonsoft.Json.dll (694 KB) | 6.7 ms | ikdasm 437 ms | 65x |
-| JVM android.jar (43 MB, 15k entries) | 280 ms | — (javap has no batch mode) | absolute |
+| JVM android.jar (43 MB, 6.4k classes) | 3.6 ms | — (javap has no batch mode) | absolute |
 | DEX classes.dex (9.4 MB) | 2.6 ms | dexsql 7.6 ms | 2.9x |
 | Telegram.apk (98 MB, 4 DEX, 148k methods) | 3.8 ms | dexsql 23.6 ms | 6.2x |
 | ELF libavcodec.so (12 MB, stripped) | 1.9 ms | objdump -t 3.6 ms | 1.9x |
@@ -144,7 +144,7 @@ latency and peak RSS; corpus and tool paths come from the environment
 
 Cold opens are lazy where the format allows: a scan that never reads a cell is
 answered from headers alone (DEX `method_ids` counts over a prefix-inflated zip
-window; ELF symtab section sizes; Mach-O `LC_SYMTAB.nsyms`), and the first
+window; ELF symtab section sizes; Mach-O `LC_SYMTAB.nsyms`; JVM class counts from the ZIP central directory), and the first
 cell access builds the tables once through a memoized recipe. NTE.app (556 MB
 UE5 arm64, 2.3M symbols): `count(*)` in 17 ms instead of 1025 ms.
 
