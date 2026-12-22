@@ -298,6 +298,53 @@ fn read_expr(r: &mut Reader<'_>) -> Result<Vec<u8>> {
     Ok(r.bytes[start..r.position].to_vec())
 }
 
+/// Cheap section scan for the lazy row count: the defined-function count
+/// (function section) plus the imported-function count (import entries whose
+/// kind is func). Walks section headers only — no types, code, or
+/// instructions are decoded.
+pub fn function_counts(bytes: &[u8]) -> Result<(u32, u32)> {
+    if bytes.len() < 8 || &bytes[..4] != b"\0asm" {
+        return err("input is not a WebAssembly module");
+    }
+    let mut r = Reader::new(bytes, 8);
+    let mut defined = 0u32;
+    let mut imported = 0u32;
+    while r.remaining() > 0 {
+        let section = r.u8()?;
+        let size = r.uleb()? as usize;
+        let mut s = r.sub(size)?;
+        match section {
+            2 => {
+                for _ in 0..s.uleb()? {
+                    s.name()?;
+                    s.name()?;
+                    match s.u8()? {
+                        0 => {
+                            s.uleb()?;
+                            imported += 1;
+                        }
+                        1 | 3 => {
+                            s.u8()?;
+                            s.u8()?;
+                        }
+                        2 => {
+                            let flags = s.u8()?;
+                            s.uleb()?;
+                            if flags & 1 != 0 {
+                                s.uleb()?;
+                            }
+                        }
+                        other => return err(format!("unsupported import kind {other}")),
+                    }
+                }
+            }
+            3 => defined = s.uleb()?,
+            _ => {}
+        }
+    }
+    Ok((defined, imported))
+}
+
 fn limits(r: &mut Reader<'_>) -> Result<()> {
     let flags = r.u8()?;
     r.uleb()?;

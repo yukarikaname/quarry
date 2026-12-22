@@ -5,11 +5,15 @@ pub mod wat;
 
 use crate::error::{QuarryError, Result, err};
 use crate::shared::database::Database;
-use crate::shared::sqlite::{Connection, inserter};
+use crate::shared::mapped::MappedFile;
+use crate::shared::sqlite::{Connection, Statement};
 use crate::shared::table::TableSpec;
-use crate::shared::vtab::{row, text, u};
+use crate::shared::vtab::{
+    SharedBuild, Sink, TableData, VecBuilder, built_table, register_lazy_table, row, text, u,
+};
 use crate::wasm::parser::{Function, Instruction, WasmModule};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const WASM_TABLES: &[TableSpec] = &[
     TableSpec {
@@ -58,6 +62,117 @@ pub const WASM_TABLES: &[TableSpec] = &[
     },
 ];
 
+/// One sink per WASM table, held by name. Generic over the [`Sink`] backend:
+/// prepared INSERT statements for the real-table eager and streaming-cache
+/// loaders, column vectors for the lazy virtual-table loader — the bind code
+/// is identical for both. Named fields so a caller can hold several at once;
+/// one instruction loop writes to three tables per reference.
+struct WasmSinks<S: Sink> {
+    files: S,
+    types: S,
+    imports: S,
+    exports: S,
+    globals: S,
+    functions: S,
+    method_opcodes: S,
+    code_items: S,
+    method_calls: S,
+    method_refs: S,
+    method_numbers: S,
+}
+
+impl WasmSinks<Statement> {
+    /// One positional INSERT per table, prepared from the spec column counts.
+    fn statements(connection: &Connection, specs: &'static [TableSpec]) -> Result<Self> {
+        fn prep(
+            connection: &Connection,
+            specs: &'static [TableSpec],
+            name: &str,
+        ) -> Result<Statement> {
+            let spec = specs
+                .iter()
+                .find(|spec| spec.name == name)
+                .ok_or_else(|| QuarryError(format!("missing WASM table {name}")))?;
+            let columns = spec.columns.split(',').count();
+            let placeholders = (1..=columns)
+                .map(|index| format!("?{index}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            connection.prepare(&format!(
+                "INSERT INTO \"{}\" VALUES ({placeholders})",
+                spec.name
+            ))
+        }
+        Ok(Self {
+            files: prep(connection, specs, "wasm_files")?,
+            types: prep(connection, specs, "wasm_types")?,
+            imports: prep(connection, specs, "wasm_imports")?,
+            exports: prep(connection, specs, "wasm_exports")?,
+            globals: prep(connection, specs, "wasm_globals")?,
+            functions: prep(connection, specs, "wasm_functions")?,
+            method_opcodes: prep(connection, specs, "wasm_method_opcodes")?,
+            code_items: prep(connection, specs, "wasm_code_items")?,
+            method_calls: prep(connection, specs, "wasm_method_calls")?,
+            method_refs: prep(connection, specs, "wasm_method_refs")?,
+            method_numbers: prep(connection, specs, "wasm_method_numbers")?,
+        })
+    }
+}
+
+impl WasmSinks<VecBuilder> {
+    fn vectors(specs: &'static [TableSpec]) -> Self {
+        fn count(specs: &'static [TableSpec], name: &str) -> usize {
+            specs
+                .iter()
+                .find(|spec| spec.name == name)
+                .map_or(0, |spec| spec.columns.split(',').count())
+        }
+        Self {
+            files: VecBuilder::new(count(specs, "wasm_files")),
+            types: VecBuilder::new(count(specs, "wasm_types")),
+            imports: VecBuilder::new(count(specs, "wasm_imports")),
+            exports: VecBuilder::new(count(specs, "wasm_exports")),
+            globals: VecBuilder::new(count(specs, "wasm_globals")),
+            functions: VecBuilder::new(count(specs, "wasm_functions")),
+            method_opcodes: VecBuilder::new(count(specs, "wasm_method_opcodes")),
+            code_items: VecBuilder::new(count(specs, "wasm_code_items")),
+            method_calls: VecBuilder::new(count(specs, "wasm_method_calls")),
+            method_refs: VecBuilder::new(count(specs, "wasm_method_refs")),
+            method_numbers: VecBuilder::new(count(specs, "wasm_method_numbers")),
+        }
+    }
+
+    /// Finish every column builder into registered data shape, in spec order —
+    /// the lazy recipe's output.
+    fn into_tables(self, specs: &'static [TableSpec]) -> Result<Vec<Arc<TableData>>> {
+        fn table(
+            specs: &'static [TableSpec],
+            name: &str,
+            builder: VecBuilder,
+        ) -> Result<Arc<TableData>> {
+            let spec = specs
+                .iter()
+                .find(|spec| spec.name == name)
+                .ok_or_else(|| QuarryError(format!("missing WASM table {name}")))?;
+            let columns = spec.columns.split(',').collect::<Vec<_>>();
+            built_table(&columns, builder.finish()?)
+        }
+        Ok(vec![
+            table(specs, "wasm_files", self.files)?,
+            table(specs, "wasm_types", self.types)?,
+            table(specs, "wasm_imports", self.imports)?,
+            table(specs, "wasm_functions", self.functions)?,
+            table(specs, "wasm_exports", self.exports)?,
+            table(specs, "wasm_globals", self.globals)?,
+            table(specs, "wasm_method_calls", self.method_calls)?,
+            table(specs, "wasm_method_refs", self.method_refs)?,
+            table(specs, "wasm_method_numbers", self.method_numbers)?,
+            table(specs, "wasm_method_opcodes", self.method_opcodes)?,
+            table(specs, "wasm_code_items", self.code_items)?,
+        ])
+    }
+}
+
 pub fn open_dataset(paths: &[PathBuf], options: crate::dataset::LoadOptions) -> Result<Database> {
     let timing = std::env::var_os("QUARRY_TIMING").is_some();
     let started = std::time::Instant::now();
@@ -66,6 +181,7 @@ pub fn open_dataset(paths: &[PathBuf], options: crate::dataset::LoadOptions) -> 
     let schema_done = started.elapsed();
     connection.configure_bulk_load()?;
     connection.execute("BEGIN IMMEDIATE")?;
+    let mut sinks = WasmSinks::statements(&connection, WASM_TABLES)?;
     let mut parsed = Vec::new();
     let mut parse_time = std::time::Duration::ZERO;
     let mut insert_time = std::time::Duration::ZERO;
@@ -77,7 +193,7 @@ pub fn open_dataset(paths: &[PathBuf], options: crate::dataset::LoadOptions) -> 
                 .map_err(|e| QuarryError(format!("{}: {e}", path.display())))?;
             parse_time += parse_started.elapsed();
             let insert_started = std::time::Instant::now();
-            insert_module(&connection, file_id as u32, path, &module, &options)?;
+            insert_module(&mut sinks, file_id as u32, path, &module, &options)?;
             insert_time += insert_started.elapsed();
             parsed.push(module);
         }
@@ -114,6 +230,73 @@ pub fn open_dataset(paths: &[PathBuf], options: crate::dataset::LoadOptions) -> 
     })
 }
 
+/// Open a one-shot query dataset whose tables build lazily: `wasm_functions`
+/// is counted from the section headers alone, and the first cell access runs
+/// the full parse-and-build once through the shared memoized recipe, streaming
+/// rows straight into column vectors.
+pub fn open_lazy(paths: &[PathBuf], options: crate::dataset::LoadOptions) -> Result<Database> {
+    let connection = Connection::memory()?;
+    connection.configure_bulk_load()?;
+    let function_count = wasm_header_counts(paths);
+    let include_views = options.include_views;
+    let paths = Arc::new(paths.to_vec());
+    let build = SharedBuild::new(Box::new(move || -> Result<Vec<Arc<TableData>>> {
+        let mut sinks = WasmSinks::vectors(WASM_TABLES);
+        for (file_id, path) in paths.iter().enumerate() {
+            let mapped = MappedFile::open(path)?;
+            let module = WasmModule::parse(mapped.bytes())
+                .map_err(|e| QuarryError(format!("{}: {e}", path.display())))?;
+            insert_module(&mut sinks, file_id as u32, path, &module, &options)?;
+        }
+        sinks.into_tables(WASM_TABLES)
+    }));
+    for (index, spec) in WASM_TABLES.iter().enumerate() {
+        let columns = spec.columns.split(',').collect::<Vec<_>>();
+        let row_count = if spec.name == "wasm_functions" {
+            function_count
+        } else {
+            None
+        };
+        register_lazy_table(
+            &connection,
+            spec.name,
+            &columns,
+            row_count,
+            build.clone(),
+            index,
+        )?;
+    }
+    if include_views {
+        crate::unified::create_views(&connection, crate::dataset::Format::Wasm)?;
+    }
+    Ok(Database {
+        connection,
+        path: None,
+        android: None,
+        jvm: None,
+        android_source: None,
+        jvm_source: None,
+        wasm: None,
+        spirv: None,
+        python: None,
+        dotnet: None,
+        dotnet_source: None,
+    })
+}
+
+/// Defined + imported function counts straight from the section headers, or
+/// `None` when an input is not a readable wasm module (the lazy table then
+/// falls back to a full build, which surfaces the real error).
+fn wasm_header_counts(paths: &[PathBuf]) -> Option<usize> {
+    let mut total = 0usize;
+    for path in paths {
+        let mapped = MappedFile::open(path).ok()?;
+        let (defined, imported) = crate::wasm::parser::function_counts(mapped.bytes()).ok()?;
+        total += defined as usize + imported as usize;
+    }
+    Some(total)
+}
+
 fn create_schema(connection: &Connection) -> Result<()> {
     for table in WASM_TABLES {
         let columns = table
@@ -137,8 +320,8 @@ fn create_schema(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn insert_module(
-    connection: &Connection,
+fn insert_module<S: Sink>(
+    sinks: &mut WasmSinks<S>,
     file_id: u32,
     path: &Path,
     module: &WasmModule,
@@ -150,20 +333,7 @@ fn insert_module(
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    let mut f = inserter(
-        connection,
-        "wasm_files",
-        &[
-            "file_id",
-            "source_path",
-            "entry_name",
-            "version",
-            "type_count",
-            "import_count",
-            "function_count",
-            "export_count",
-        ],
-    )?;
+    let mut f = &mut sinks.files;
     u(&mut f, 1, file_id)?;
     text(&mut f, 2, &source)?;
     text(&mut f, 3, &entry)?;
@@ -174,11 +344,7 @@ fn insert_module(
     u(&mut f, 8, module.exports.len() as u32)?;
     row(&mut f)?;
 
-    let mut t = inserter(
-        connection,
-        "wasm_types",
-        &["file_id", "type_idx", "params", "results"],
-    )?;
+    let mut t = &mut sinks.types;
     for (index, ty) in module.types.iter().enumerate() {
         u(&mut t, 1, file_id)?;
         u(&mut t, 2, index as u32)?;
@@ -203,18 +369,7 @@ fn insert_module(
         row(&mut t)?;
     }
 
-    let mut i = inserter(
-        connection,
-        "wasm_imports",
-        &[
-            "file_id",
-            "import_idx",
-            "module",
-            "name",
-            "kind",
-            "type_idx",
-        ],
-    )?;
+    let mut i = &mut sinks.imports;
     for (index, import) in module.imports.iter().enumerate() {
         u(&mut i, 1, file_id)?;
         u(&mut i, 2, index as u32)?;
@@ -225,11 +380,7 @@ fn insert_module(
         row(&mut i)?;
     }
 
-    let mut e = inserter(
-        connection,
-        "wasm_exports",
-        &["file_id", "export_idx", "name", "kind", "\"index\""],
-    )?;
+    let mut e = &mut sinks.exports;
     for (index, export) in module.exports.iter().enumerate() {
         u(&mut e, 1, file_id)?;
         u(&mut e, 2, index as u32)?;
@@ -239,17 +390,7 @@ fn insert_module(
         row(&mut e)?;
     }
 
-    let mut g = inserter(
-        connection,
-        "wasm_globals",
-        &[
-            "file_id",
-            "global_idx",
-            "value_type",
-            "mutable",
-            "init_expr_hex",
-        ],
-    )?;
+    let mut g = &mut sinks.globals;
     for (index, global) in module.globals.iter().enumerate() {
         u(&mut g, 1, file_id)?;
         u(&mut g, 2, index as u32)?;
@@ -275,7 +416,7 @@ fn insert_module(
         .collect::<Vec<_>>();
     for (index, import) in imported_functions.iter().enumerate() {
         insert_function(
-            connection,
+            sinks,
             file_id,
             index as u32,
             true,
@@ -287,7 +428,7 @@ fn insert_module(
     }
     for (index, function) in module.functions.iter().enumerate() {
         insert_function(
-            connection,
+            sinks,
             file_id,
             imported_functions.len() as u32 + index as u32,
             false,
@@ -301,8 +442,8 @@ fn insert_module(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn insert_function(
-    connection: &Connection,
+fn insert_function<S: Sink>(
+    sinks: &mut WasmSinks<S>,
     file_id: u32,
     function_idx: u32,
     imported: bool,
@@ -321,21 +462,7 @@ fn insert_function(
             String::new(),
         )
     };
-    let mut f = inserter(
-        connection,
-        "wasm_functions",
-        &[
-            "file_id",
-            "function_idx",
-            "imported",
-            "type_idx",
-            "export_name",
-            "code_size",
-            "local_count",
-            "opcode_count",
-            "opcode_hex",
-        ],
-    )?;
+    let mut f = &mut sinks.functions;
     u(&mut f, 1, file_id)?;
     u(&mut f, 2, function_idx)?;
     u(&mut f, 3, u32::from(imported))?;
@@ -354,11 +481,7 @@ fn insert_function(
     row(&mut f)?;
 
     if include_opcode_hex {
-        let mut o = inserter(
-            connection,
-            "wasm_method_opcodes",
-            &["file_id", "function_idx", "opcode_count", "opcode_hex"],
-        )?;
+        let mut o = &mut sinks.method_opcodes;
         u(&mut o, 1, file_id)?;
         u(&mut o, 2, function_idx)?;
         if code.is_some() {
@@ -374,17 +497,7 @@ fn insert_function(
     let Some(code) = code.filter(|_| options.prepare_code) else {
         return Ok(());
     };
-    let mut ci = inserter(
-        connection,
-        "wasm_code_items",
-        &[
-            "file_id",
-            "function_idx",
-            "body_off",
-            "code_size",
-            "local_count",
-        ],
-    )?;
+    let mut ci = &mut sinks.code_items;
     u(&mut ci, 1, file_id)?;
     u(&mut ci, 2, function_idx)?;
     ci.bind_i64(3, code.body_off as i64)?;
@@ -392,49 +505,18 @@ fn insert_function(
     u(&mut ci, 5, code.local_count)?;
     row(&mut ci)?;
 
-    insert_instructions(
-        connection,
-        file_id,
-        function_idx,
-        code.instructions.as_slice(),
-    )
+    insert_instructions(sinks, file_id, function_idx, code.instructions.as_slice())
 }
 
-fn insert_instructions(
-    connection: &Connection,
+fn insert_instructions<S: Sink>(
+    sinks: &mut WasmSinks<S>,
     file_id: u32,
     function_idx: u32,
     instructions: &[Instruction],
 ) -> Result<()> {
-    let mut calls = inserter(
-        connection,
-        "wasm_method_calls",
-        &[
-            "file_id",
-            "function_idx",
-            "caller",
-            "callee_function_idx",
-            "callee",
-            "kind",
-        ],
-    )?;
-    let mut refs = inserter(
-        connection,
-        "wasm_method_refs",
-        &["file_id", "function_idx", "index_kind", "\"index\""],
-    )?;
-    let mut numbers = inserter(
-        connection,
-        "wasm_method_numbers",
-        &[
-            "file_id",
-            "function_idx",
-            "opcode",
-            "number_type",
-            "long_value",
-            "double_value",
-        ],
-    )?;
+    let mut calls = &mut sinks.method_calls;
+    let mut refs = &mut sinks.method_refs;
+    let mut numbers = &mut sinks.method_numbers;
     for instruction in instructions {
         for reference in &instruction.references {
             u(&mut refs, 1, file_id)?;
@@ -511,12 +593,13 @@ pub fn build_cache(
     connection.configure_bulk_load()?;
     connection.execute("BEGIN")?;
     crate::unified::create_views(&connection, crate::dataset::Format::Wasm)?;
+    let mut sinks = WasmSinks::statements(&connection, WASM_TABLES)?;
     let result = (|| -> Result<()> {
         for (file_id, path) in paths.iter().enumerate() {
             let bytes = std::fs::read(path)?;
             let module = WasmModule::parse(&bytes)
                 .map_err(|e| QuarryError(format!("{}: {e}", path.display())))?;
-            insert_module(&connection, file_id as u32, path, &module, options)?;
+            insert_module(&mut sinks, file_id as u32, path, &module, options)?;
         }
         Ok(())
     })();
@@ -568,6 +651,34 @@ mod tests {
             Some(crate::shared::sqlite::Value::Int64(value)) => *value,
             other => panic!("unexpected count for {sql}: {other:?}"),
         }
+    }
+
+    #[test]
+    fn lazy_counts_match_eager_and_materialize() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/example.wasm");
+        let options = crate::dataset::LoadOptions::full();
+        let lazy = open_lazy(std::slice::from_ref(&path), options.clone()).unwrap();
+        let eager = open_dataset(std::slice::from_ref(&path), options).unwrap();
+        for table in [
+            "wasm_files",
+            "wasm_types",
+            "wasm_functions",
+            "wasm_exports",
+            "wasm_method_calls",
+        ] {
+            let sql = format!("select count(*) from {table}");
+            assert_eq!(
+                count_of(&lazy.connection, &sql),
+                count_of(&eager.connection, &sql),
+                "{table} row counts differ"
+            );
+        }
+        // Column access materializes the lazy tables.
+        let rows = lazy
+            .connection
+            .query_batch("select source_path from wasm_files limit 1", 0, 10)
+            .unwrap();
+        assert!(!rows.is_empty(), "materialized wasm_files returned no rows");
     }
 
     #[test]

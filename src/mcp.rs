@@ -268,6 +268,11 @@ impl Server {
                             .get(id)
                             .map(|database| database.jvm_source.is_none())
                             .unwrap_or(false),
+                        crate::dataset::Format::Wasm => self
+                            .datasets
+                            .get(id)
+                            .map(|database| database.wasm.is_none())
+                            .unwrap_or(false),
                         _ => false,
                     };
                     if lazy {

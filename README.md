@@ -132,7 +132,7 @@ latency and peak RSS; corpus and tool paths come from the environment
 
 | Input | quarry cold | Reference tool | Result |
 |---|---|---|---|
-| WASM ffmpeg.wasm (30 MB, SIMD+atomics) | 320 ms | wasm2wat 2176 ms | 6.8x |
+| WASM ffmpeg.wasm (30 MB, SIMD+atomics) | 7.3 ms | wasm2wat 2748 ms | 376x |
 | Vulkan shader benchmark-large.spv (1.2 MB) | 2.8 ms | spirv-dis 32.2 ms | 11.5x |
 | Newtonsoft.Json.dll (694 KB) | 6.7 ms | ikdasm 437 ms | 65x |
 | JVM android.jar (43 MB, 6.4k classes) | 3.6 ms | — (javap has no batch mode) | absolute |
@@ -144,7 +144,7 @@ latency and peak RSS; corpus and tool paths come from the environment
 
 Cold opens are lazy where the format allows: a scan that never reads a cell is
 answered from headers alone (DEX `method_ids` counts over a prefix-inflated zip
-window; ELF symtab section sizes; Mach-O `LC_SYMTAB.nsyms`; JVM class counts from the ZIP central directory), and the first
+window; ELF symtab section sizes; Mach-O `LC_SYMTAB.nsyms`; JVM class counts from the ZIP central directory; WASM function counts from the section headers), and the first
 cell access builds the tables once through a memoized recipe. NTE.app (556 MB
 UE5 arm64, 2.3M symbols): `count(*)` in 17 ms instead of 1025 ms.
 
