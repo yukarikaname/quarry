@@ -79,9 +79,9 @@ USAGE:
                [--limit N] [--offset N] [--output FILE] [--cache NAME=SELECT]...
                (--sql SQL | --file SQL_FILE | --interactive)...
   quarry shell [--database FILE] [--readonly]
-  quarry prepare-cache --input APK_OR_DEX --output CACHE.sqlite
+  quarry prepare-cache --input FILE --output CACHE.sqlite
   quarry query-cache --cache-file CACHE.sqlite --sql SQL [--format table|json|csv]
-  quarry decode --input APK_OR_DEX --method 'Lpkg/Class;->method(I)V' [--file-id N]
+  quarry decode --input FILE --method NAME [--file-id N]
   quarry tables [--database FILE]
   quarry describe TABLE [--database FILE] [--format table|json|csv]
   quarry schema [TABLE] [--database FILE]
@@ -92,7 +92,8 @@ USAGE:
 
 With no --database, queries use a private in-memory SQLite database.
 The SQLite engine is linked from the host; no network or JVM is required.
-DEX/APK adapters are intentionally left for a later milestone.
+Formats: DEX/APK (Android), JVM class/jar, WebAssembly, SPIR-V, CPython
+.pyc, .NET assemblies, ELF and Mach-O (metadata only; decode says so).
 "#
     );
 }
