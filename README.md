@@ -125,14 +125,14 @@ a format it does not fully implement.
 
 Apple M6 (12 cores), median of 5, quarry and reference alternated within each
 round. "Cold" is a one-shot `query --input` answering a representative count;
-the reference runs the same file through its full dump.
+the reference runs the same file through its dump.
 `tools/bench_formats.py` reproduces every row plus cache load time, warm-query
 latency and peak RSS; corpus and tool paths come from the environment
 (`QUARRY_BENCH_INPUTS`, `QUARRY_BENCH_NEWTONSOFT`, `DEXSQL`, `ANDROID_HOME`).
 
 | Input | quarry cold | Reference tool | Result |
 |---|---|---|---|
-| WASM ffmpeg.wasm (30 MB, SIMD+atomics) | 7.3 ms | wasm2wat 2748 ms | 376x |
+| WASM ffmpeg.wasm (30 MB, SIMD+atomics) | 3.8 ms | wasm-objdump -h 12 ms | 3.2x |
 | Vulkan shader benchmark-large.spv (1.2 MB) | 2.8 ms | spirv-dis 32.2 ms | 11.5x |
 | Newtonsoft.Json.dll (694 KB) | 6.7 ms | ikdasm 437 ms | 65x |
 | JVM android.jar (43 MB, 6.4k classes) | 3.6 ms | — (javap has no batch mode) | absolute |
@@ -144,9 +144,11 @@ latency and peak RSS; corpus and tool paths come from the environment
 
 Cold opens are lazy where the format allows: a scan that never reads a cell is
 answered from headers alone (DEX `method_ids` counts over a prefix-inflated zip
-window; ELF symtab section sizes; Mach-O `LC_SYMTAB.nsyms`; JVM class counts from the ZIP central directory; WASM function counts from the section headers), and the first
-cell access builds the tables once through a memoized recipe. NTE.app (556 MB
-UE5 arm64, 2.3M symbols): `count(*)` in 17 ms instead of 1025 ms.
+window; ELF symtab section sizes; Mach-O `LC_SYMTAB.nsyms`; JVM class counts
+from the ZIP central directory; WASM function counts from the section
+headers), and the first cell access builds the tables once through a memoized
+recipe. NTE.app (556 MB UE5 arm64, 2.3M symbols): `count(*)` in 17 ms instead
+of 1025 ms.
 
 The persistent cache is where the relational layer pays off. Telegram
 `prepare-cache`: 9.5 s into a 2.1 GB, 33-table file (18.1M debug line entries,

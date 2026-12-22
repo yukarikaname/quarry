@@ -177,7 +177,7 @@ TARGETS = [
         "select count(*) from wasm_functions",
         ["wasm_functions", "wasm_exports"],
         [("functions", "select count(*) from wasm_functions")],
-        [("wasm2wat", ["wasm2wat", "--enable-threads", None])],
+        [("wasm-objdump -h", ["wasm-objdump", "-h", None])],
     ),
     (
         "DEX classes.dex (9.8MB)",
