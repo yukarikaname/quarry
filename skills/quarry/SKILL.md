@@ -78,6 +78,7 @@ Android DEX/APK, JVM, WebAssembly, SPIR-V, CPython, .NET, ELF, Mach-O.
   relocations and code signatures are not attributed call edges without
   disassembly. ELF imports are `elf_symbols` rows with `undefined = 1`;
   dependencies are `elf_dynamic` rows with `tag = 'NEEDED'`.
-- Lazy formats (Android, ELF, Mach-O, JVM): count-only scans stay in the
+- Lazy formats (Android, ELF, Mach-O, JVM, WASM): count-only scans stay in the
   millisecond range off header counts; reading any cell builds the tables
-  once. JVM `jvm_classes` counts come from the JAR/ZIP central directory.
+  once. JVM `jvm_classes` counts come from the JAR/ZIP central directory;
+  WASM `wasm_functions` counts come from the module section headers.
