@@ -446,7 +446,34 @@ fn decode_instructions(bytes: &[u8]) -> Result<Vec<Instruction>> {
                 }
                 width = 1 + r.position - (pc + 1);
             }
-            0xfd => return err("SIMD opcode decoding is not implemented yet"),
+            0xfd => {
+                let mut r = Reader::new(bytes, pc + 1);
+                let sub = r.uleb()?;
+                // Sub-opcodes carrying immediates, derived from wabt's
+                // assembler: memarg loads/stores (0x00-0x0b, 0x5c-0x5d),
+                // memarg+lane (0x54-0x5b), lane index (0x15-0x22), and the
+                // two 16-byte immediates (v128.const, i8x16.shuffle). Every
+                // other 0xfd sub-opcode is bare.
+                match sub {
+                    0x00..=0x0b | 0x5c | 0x5d => {
+                        r.uleb()?;
+                        r.uleb()?;
+                    }
+                    0x54..=0x5b => {
+                        r.uleb()?;
+                        r.uleb()?;
+                        r.u8()?;
+                    }
+                    0x15..=0x22 => {
+                        r.u8()?;
+                    }
+                    0x0c | 0x0d => {
+                        r.take(16)?;
+                    }
+                    _ => {}
+                }
+                width = 1 + r.position - (pc + 1);
+            }
             _ => {}
         }
         if pc + width > bytes.len() {
