@@ -47,11 +47,17 @@ QUARRY = os.environ.get("QUARRY", os.path.join(REPO, "target", "release", "quarr
 #                           benchmark-large.spv, benchmark.wasm
 #   QUARRY_BENCH_NEWTONSOFT Newtonsoft.Json.dll (.NET corpus)
 #   DEXSQL                  dexsql binary (DEX reference)
+#   PYTHON_DIS              CPython interpreter matching the pyc corpus
+#                           (its `dis` module is the Python reference)
 # The Android SDK is located via ANDROID_HOME / ANDROID_SDK_ROOT, falling
 # back to the default per-user install directory.
 RE_TOOLS = os.environ.get("QUARRY_BENCH_INPUTS", "")
 NEWTONSOFT = os.environ.get("QUARRY_BENCH_NEWTONSOFT", "")
 DEXSQL = os.environ.get("DEXSQL", "")
+# Interpreter matching the CPython pyc corpus file (3.14 for argparse-314);
+# its `dis` module is the same-category full-decode reference. Unset skips
+# the Python reference.
+PYTHON_DIS = os.environ.get("PYTHON_DIS", "")
 DYLD = "/usr/lib/dyld"  # a system path, identical on every macOS install
 
 
@@ -212,6 +218,27 @@ TARGETS = [
         ["jvm_classes", "jvm_methods", "jvm_fields"],
         [("methods", "select count(*) from jvm_methods")],
         [],
+    ),
+    (
+        "CPython argparse-314.pyc (100KB, py3.14)",
+        corpus("pyc/argparse-314.pyc"),
+        "select count(*) from python_instructions",
+        ["python_code_objects", "python_instructions"],
+        [("instructions", "select count(*) from python_instructions")],
+        # CPython's own `dis` is the same-category reference: every code
+        # object fully decoded. PYTHON_DIS must match the pyc version.
+        [
+            (
+                "CPython dis",
+                [
+                    PYTHON_DIS,
+                    "-c",
+                    "import dis, marshal, sys; "
+                    "dis.dis(marshal.loads(open(sys.argv[1],'rb').read()[16:]))",
+                    None,
+                ],
+            )
+        ],
     ),
     (
         "ELF minimal.so (fixture)",

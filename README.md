@@ -141,6 +141,7 @@ latency and peak RSS; corpus and tool paths come from the environment
 | ELF libavcodec.so (12 MB, stripped) | 2.9 ms | objdump -t 5.4 ms | 1.9x |
 | ELF libc++_shared.so (8.9 MB, NDK, unstripped) | 5.2 ms | objdump -t 8.4 ms | 1.6x |
 | Mach-O dyld (4.0 MB fat, 3 slices) | 2.8 ms | otool -l 6.7 ms | 2.4x |
+| CPython argparse-314.pyc (100 KB, py3.14) | 15.1 ms | CPython dis 47 ms | 3.1x |
 
 Cold opens are lazy where the format allows: a scan that never reads a cell is
 answered from headers alone (DEX `method_ids` counts over a prefix-inflated zip
