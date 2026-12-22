@@ -7,10 +7,14 @@ use crate::error::{QuarryError, Result, err};
 use crate::jvm::parser::{ClassFile, CpEntry, JvmInstruction, JvmMethod, primitive_array_type};
 use crate::shared::archive::{JvmInput, read_jvm_inputs};
 use crate::shared::database::Database;
-use crate::shared::sqlite::{Connection, Statement, inserter};
+use crate::shared::sqlite::{Connection, Statement};
 use crate::shared::table::TableSpec;
-use crate::shared::vtab::{optional_f64, optional_i64, optional_text, optional_u, row, text, u};
+use crate::shared::vtab::{
+    SharedBuild, Sink, TableData, VecBuilder, built_table, optional_f64, optional_i64,
+    optional_text, optional_u, register_lazy_table, row, text, u,
+};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const JVM_TABLES: &[TableSpec] = &[
     TableSpec {
@@ -109,6 +113,96 @@ pub fn open_dataset(paths: &[PathBuf], options: crate::dataset::LoadOptions) -> 
     })
 }
 
+/// Open a one-shot query dataset whose tables build lazily: a jar's class
+/// entries are counted from its ZIP central directory without inflating them,
+/// so `count(*) from jvm_classes` is answered without a build, and the first
+/// cell access runs the full parse-and-build once through the shared memoized
+/// recipe, streaming rows straight into column vectors.
+pub fn open_lazy(paths: &[PathBuf], options: crate::dataset::LoadOptions) -> Result<Database> {
+    let connection = Connection::memory()?;
+    connection.configure_bulk_load()?;
+    let class_count = lazy_jvm_row_counts(paths);
+    let include_views = options.include_views;
+    let paths = Arc::new(paths.to_vec());
+    let build = SharedBuild::new(Box::new(move || -> Result<Vec<Arc<TableData>>> {
+        let mut sinks = JvmSinks::vectors(JVM_TABLES);
+        let inputs = read_jvm_inputs(&paths)?;
+        for (chunk_index, chunk) in inputs.chunks(512).enumerate() {
+            let parsed = crate::shared::parallel::try_map(chunk, |input| {
+                ClassFile::parse_with_code(&input.bytes, options.prepare_code).map_err(|e| {
+                    QuarryError(format!("{}!{}: {e}", input.source_path, input.entry_name))
+                })
+            })?;
+            for (offset, (input, class)) in chunk.iter().zip(parsed.iter()).enumerate() {
+                insert_class(
+                    &mut sinks,
+                    (chunk_index * 512 + offset) as u32,
+                    input,
+                    class,
+                    &options,
+                )?;
+            }
+        }
+        sinks.into_tables(JVM_TABLES)
+    }));
+    for (index, spec) in JVM_TABLES.iter().enumerate() {
+        let columns = spec.columns.split(',').collect::<Vec<_>>();
+        let row_count = if spec.name == "jvm_classes" {
+            class_count
+        } else {
+            None
+        };
+        register_lazy_table(
+            &connection,
+            spec.name,
+            &columns,
+            row_count,
+            build.clone(),
+            index,
+        )?;
+    }
+    if include_views {
+        crate::unified::create_views(&connection, crate::dataset::Format::Jvm)?;
+    }
+    Ok(Database {
+        connection,
+        path: None,
+        android: None,
+        jvm: None,
+        android_source: None,
+        jvm_source: None,
+        wasm: None,
+        spirv: None,
+        python: None,
+        dotnet: None,
+        dotnet_source: None,
+    })
+}
+
+/// Cheap row count for `jvm_classes`: a jar's class entries are enumerated by
+/// its ZIP central directory without inflating a single entry, so the count is
+/// answered at open time. Every `.class` entry is assumed to carry the
+/// class-file magic the eager loader checks — true for every real jar.
+fn lazy_jvm_row_counts(paths: &[PathBuf]) -> Option<usize> {
+    let mut total = 0usize;
+    for path in paths {
+        let mapped = crate::shared::mapped::MappedFile::open(path).ok()?;
+        let bytes = mapped.bytes();
+        if bytes.starts_with(b"PK\x03\x04") {
+            let entries = crate::shared::archive::zip_scan(bytes).ok()?;
+            total += entries
+                .iter()
+                .filter(|entry| entry.name.ends_with(".class"))
+                .count();
+        } else if bytes.starts_with(&[0xca, 0xfe, 0xba, 0xbe]) {
+            total += 1;
+        } else {
+            return None;
+        }
+    }
+    Some(total)
+}
+
 /// Parse the inputs and insert every class row, in chunks of 512. Returns
 /// the parsed classes when `retain` asks (the eager loader keeps them for
 /// `decode`); the cache path streams with nothing retained.
@@ -122,7 +216,7 @@ fn build_into(
     let mut parse_time = std::time::Duration::ZERO;
     let mut insert_time = std::time::Duration::ZERO;
     let mut retained = Vec::new();
-    let mut cache = StatementCache::new(connection);
+    let mut sinks = JvmSinks::statements(connection, JVM_TABLES)?;
     for (chunk_index, chunk) in inputs.chunks(512).enumerate() {
         let parse_started = std::time::Instant::now();
         let parsed = crate::shared::parallel::try_map(chunk, |input| {
@@ -134,7 +228,7 @@ fn build_into(
         let insert_started = std::time::Instant::now();
         for (offset, (input, class)) in chunk.iter().zip(parsed.iter()).enumerate() {
             insert_class(
-                &mut cache,
+                &mut sinks,
                 (chunk_index * 512 + offset) as u32,
                 input,
                 class,
@@ -245,72 +339,140 @@ fn create_schema(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Prepared statements, memoized per table. Preparing an INSERT per class
-/// or per method dominated the build — a large jar carries hundreds of
-/// thousands of them; one statement per table, reset after every row, does
-/// the same work the vector loaders do. Each statement lives in its own
-/// field so callers can hold several at once — one method body writes to
-/// six tables per instruction.
-struct StatementCache<'a> {
-    connection: &'a Connection,
-    files: Option<Statement>,
-    constant_pool: Option<Statement>,
-    classes: Option<Statement>,
-    interfaces: Option<Statement>,
-    fields: Option<Statement>,
-    methods: Option<Statement>,
-    strings: Option<Statement>,
-    method_strings: Option<Statement>,
-    method_calls: Option<Statement>,
-    method_field_accesses: Option<Statement>,
-    method_used_types: Option<Statement>,
-    method_refs: Option<Statement>,
-    method_numbers: Option<Statement>,
-    method_opcodes: Option<Statement>,
-    code_items: Option<Statement>,
+/// One sink per JVM table, held by name. Generic over the [`Sink`] backend:
+/// prepared INSERT statements for the real-table eager and streaming-cache
+/// loaders, column vectors for the lazy virtual-table loader — the bind code
+/// in `insert_class` and friends is identical for both. Named fields rather
+/// than one vector so a caller can hold several sinks at once; one method
+/// body writes to six tables per instruction.
+struct JvmSinks<S: Sink> {
+    files: S,
+    constant_pool: S,
+    classes: S,
+    interfaces: S,
+    fields: S,
+    methods: S,
+    strings: S,
+    method_strings: S,
+    method_calls: S,
+    method_field_accesses: S,
+    method_used_types: S,
+    method_refs: S,
+    method_numbers: S,
+    method_opcodes: S,
+    code_items: S,
 }
 
-impl<'a> StatementCache<'a> {
-    fn new(connection: &'a Connection) -> Self {
+impl JvmSinks<Statement> {
+    /// One positional INSERT per table, prepared from the spec column counts.
+    fn statements(connection: &Connection, specs: &'static [TableSpec]) -> Result<Self> {
+        fn prep(
+            connection: &Connection,
+            specs: &'static [TableSpec],
+            name: &str,
+        ) -> Result<Statement> {
+            let spec = specs
+                .iter()
+                .find(|spec| spec.name == name)
+                .ok_or_else(|| QuarryError(format!("missing JVM table {name}")))?;
+            let columns = spec.columns.split(',').count();
+            let placeholders = (1..=columns)
+                .map(|index| format!("?{index}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            connection.prepare(&format!(
+                "INSERT INTO \"{}\" VALUES ({placeholders})",
+                spec.name
+            ))
+        }
+        Ok(Self {
+            files: prep(connection, specs, "jvm_files")?,
+            constant_pool: prep(connection, specs, "jvm_constant_pool")?,
+            classes: prep(connection, specs, "jvm_classes")?,
+            interfaces: prep(connection, specs, "jvm_interfaces")?,
+            fields: prep(connection, specs, "jvm_fields")?,
+            methods: prep(connection, specs, "jvm_methods")?,
+            strings: prep(connection, specs, "jvm_strings")?,
+            method_strings: prep(connection, specs, "jvm_method_strings")?,
+            method_calls: prep(connection, specs, "jvm_method_calls")?,
+            method_field_accesses: prep(connection, specs, "jvm_method_field_accesses")?,
+            method_used_types: prep(connection, specs, "jvm_method_used_types")?,
+            method_refs: prep(connection, specs, "jvm_method_refs")?,
+            method_numbers: prep(connection, specs, "jvm_method_numbers")?,
+            method_opcodes: prep(connection, specs, "jvm_method_opcodes")?,
+            code_items: prep(connection, specs, "jvm_code_items")?,
+        })
+    }
+}
+
+impl JvmSinks<VecBuilder> {
+    fn vectors(specs: &'static [TableSpec]) -> Self {
+        fn count(specs: &'static [TableSpec], name: &str) -> usize {
+            specs
+                .iter()
+                .find(|spec| spec.name == name)
+                .map_or(0, |spec| spec.columns.split(',').count())
+        }
         Self {
-            connection,
-            files: None,
-            constant_pool: None,
-            classes: None,
-            interfaces: None,
-            fields: None,
-            methods: None,
-            strings: None,
-            method_strings: None,
-            method_calls: None,
-            method_field_accesses: None,
-            method_used_types: None,
-            method_refs: None,
-            method_numbers: None,
-            method_opcodes: None,
-            code_items: None,
+            files: VecBuilder::new(count(specs, "jvm_files")),
+            constant_pool: VecBuilder::new(count(specs, "jvm_constant_pool")),
+            classes: VecBuilder::new(count(specs, "jvm_classes")),
+            interfaces: VecBuilder::new(count(specs, "jvm_interfaces")),
+            fields: VecBuilder::new(count(specs, "jvm_fields")),
+            methods: VecBuilder::new(count(specs, "jvm_methods")),
+            strings: VecBuilder::new(count(specs, "jvm_strings")),
+            method_strings: VecBuilder::new(count(specs, "jvm_method_strings")),
+            method_calls: VecBuilder::new(count(specs, "jvm_method_calls")),
+            method_field_accesses: VecBuilder::new(count(specs, "jvm_method_field_accesses")),
+            method_used_types: VecBuilder::new(count(specs, "jvm_method_used_types")),
+            method_refs: VecBuilder::new(count(specs, "jvm_method_refs")),
+            method_numbers: VecBuilder::new(count(specs, "jvm_method_numbers")),
+            method_opcodes: VecBuilder::new(count(specs, "jvm_method_opcodes")),
+            code_items: VecBuilder::new(count(specs, "jvm_code_items")),
         }
     }
-}
 
-/// Prepare the slot's INSERT on first use; later calls hand back the
-/// prepared statement. A free function, not a method, so the borrow is
-/// limited to the one field the caller holds — several slots stay alive
-/// side by side inside `insert_method`.
-fn slot<'s>(
-    connection: &Connection,
-    prepared: &'s mut Option<Statement>,
-    table: &'static str,
-    columns: &[&str],
-) -> Result<&'s mut Statement> {
-    if prepared.is_none() {
-        *prepared = Some(inserter(connection, table, columns)?);
+    /// Finish every column builder into registered data shape, in spec order —
+    /// the lazy recipe's output.
+    fn into_tables(self, specs: &'static [TableSpec]) -> Result<Vec<Arc<TableData>>> {
+        fn table(
+            specs: &'static [TableSpec],
+            name: &str,
+            builder: VecBuilder,
+        ) -> Result<Arc<TableData>> {
+            let spec = specs
+                .iter()
+                .find(|spec| spec.name == name)
+                .ok_or_else(|| QuarryError(format!("missing JVM table {name}")))?;
+            let columns = spec.columns.split(',').collect::<Vec<_>>();
+            built_table(&columns, builder.finish()?)
+        }
+        Ok(vec![
+            table(specs, "jvm_files", self.files)?,
+            table(specs, "jvm_constant_pool", self.constant_pool)?,
+            table(specs, "jvm_classes", self.classes)?,
+            table(specs, "jvm_interfaces", self.interfaces)?,
+            table(specs, "jvm_fields", self.fields)?,
+            table(specs, "jvm_methods", self.methods)?,
+            table(specs, "jvm_strings", self.strings)?,
+            table(specs, "jvm_method_strings", self.method_strings)?,
+            table(specs, "jvm_method_calls", self.method_calls)?,
+            table(
+                specs,
+                "jvm_method_field_accesses",
+                self.method_field_accesses,
+            )?,
+            table(specs, "jvm_method_used_types", self.method_used_types)?,
+            table(specs, "jvm_method_refs", self.method_refs)?,
+            table(specs, "jvm_method_numbers", self.method_numbers)?,
+            table(specs, "jvm_method_opcodes", self.method_opcodes)?,
+            table(specs, "jvm_code_items", self.code_items)?,
+        ])
     }
-    Ok(prepared.as_mut().expect("statement was just prepared"))
 }
 
-fn insert_class(
-    cache: &mut StatementCache,
+fn insert_class<S: Sink>(
+    sinks: &mut JvmSinks<S>,
     file_id: u32,
     input: &JvmInput,
     class: &ClassFile,
@@ -337,22 +499,7 @@ fn insert_class(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let mut f = slot(
-        cache.connection,
-        &mut cache.files,
-        "jvm_files",
-        &[
-            "file_id",
-            "source_path",
-            "entry_name",
-            "major_version",
-            "minor_version",
-            "constant_pool_count",
-            "access_flags",
-            "this_class",
-            "super_class",
-        ],
-    )?;
+    let mut f = &mut sinks.files;
     u(&mut f, 1, file_id)?;
     text(&mut f, 2, &input.source_path)?;
     text(&mut f, 3, &input.entry_name)?;
@@ -365,22 +512,9 @@ fn insert_class(
     row(&mut f)?;
 
     if options.include_constant_pool {
-        insert_constant_pool(cache, file_id, class)?;
+        insert_constant_pool(sinks, file_id, class)?;
     }
-    let mut c = slot(
-        cache.connection,
-        &mut cache.classes,
-        "jvm_classes",
-        &[
-            "file_id",
-            "class_idx",
-            "descriptor",
-            "access_flags",
-            "superclass_descriptor",
-            "interface_count",
-            "source_file",
-        ],
-    )?;
+    let mut c = &mut sinks.classes;
     u(&mut c, 1, file_id)?;
     u(&mut c, 2, class.this_class as u32)?;
     text(&mut c, 3, &class_descriptor)?;
@@ -390,18 +524,7 @@ fn insert_class(
     optional_text(&mut c, 7, class.source_file.as_deref())?;
     row(&mut c)?;
 
-    let mut ci = slot(
-        cache.connection,
-        &mut cache.interfaces,
-        "jvm_interfaces",
-        &[
-            "file_id",
-            "class_idx",
-            "ordinal",
-            "interface_cp_idx",
-            "descriptor",
-        ],
-    )?;
+    let mut ci = &mut sinks.interfaces;
     for (ordinal, interface) in class.interfaces.iter().enumerate() {
         u(&mut ci, 1, file_id)?;
         u(&mut ci, 2, class.this_class as u32)?;
@@ -411,20 +534,7 @@ fn insert_class(
         row(&mut ci)?;
     }
 
-    let mut jf = slot(
-        cache.connection,
-        &mut cache.fields,
-        "jvm_fields",
-        &[
-            "file_id",
-            "class_idx",
-            "class_descriptor",
-            "field_idx",
-            "field_name",
-            "field_descriptor",
-            "access_flags",
-        ],
-    )?;
+    let mut jf = &mut sinks.fields;
     for (index, field) in class.fields.iter().enumerate() {
         u(&mut jf, 1, file_id)?;
         u(&mut jf, 2, class.this_class as u32)?;
@@ -436,12 +546,7 @@ fn insert_class(
         row(&mut jf)?;
     }
 
-    let mut strings = slot(
-        cache.connection,
-        &mut cache.strings,
-        "jvm_strings",
-        &["file_id", "cp_idx", "value"],
-    )?;
+    let mut strings = &mut sinks.strings;
     for (index, entry) in class.constant_pool.iter().enumerate() {
         if let CpEntry::StringRef(_) = entry {
             u(&mut strings, 1, file_id)?;
@@ -453,7 +558,7 @@ fn insert_class(
 
     for (method_idx, method) in class.methods.iter().enumerate() {
         insert_method(
-            cache,
+            sinks,
             file_id,
             class,
             method_idx,
@@ -466,26 +571,12 @@ fn insert_class(
     Ok(())
 }
 
-fn insert_constant_pool(cache: &mut StatementCache, file_id: u32, class: &ClassFile) -> Result<()> {
-    let mut s = slot(
-        cache.connection,
-        &mut cache.constant_pool,
-        "jvm_constant_pool",
-        &[
-            "file_id",
-            "cp_idx",
-            "tag",
-            "tag_name",
-            "value",
-            "class_index",
-            "name_and_type_index",
-            "name_index",
-            "descriptor_index",
-            "reference_index",
-            "long_value",
-            "double_value",
-        ],
-    )?;
+fn insert_constant_pool<S: Sink>(
+    sinks: &mut JvmSinks<S>,
+    file_id: u32,
+    class: &ClassFile,
+) -> Result<()> {
+    let mut s = &mut sinks.constant_pool;
     for (index, entry) in class.constant_pool.iter().enumerate() {
         if matches!(entry, CpEntry::Empty) {
             continue;
@@ -594,8 +685,8 @@ fn insert_constant_pool(cache: &mut StatementCache, file_id: u32, class: &ClassF
 }
 
 #[allow(clippy::too_many_arguments)]
-fn insert_method(
-    cache: &mut StatementCache,
+fn insert_method<S: Sink>(
+    sinks: &mut JvmSinks<S>,
     file_id: u32,
     class: &ClassFile,
     method_idx: usize,
@@ -617,26 +708,7 @@ fn insert_method(
             String::new(),
         )
     };
-    let mut m = slot(
-        cache.connection,
-        &mut cache.methods,
-        "jvm_methods",
-        &[
-            "file_id",
-            "class_idx",
-            "class_descriptor",
-            "method_idx",
-            "name",
-            "descriptor",
-            "full_descriptor",
-            "access_flags",
-            "max_stack",
-            "max_locals",
-            "code_length",
-            "opcode_count",
-            "opcode_hex",
-        ],
-    )?;
+    let mut m = &mut sinks.methods;
     u(&mut m, 1, file_id)?;
     u(&mut m, 2, class.this_class as u32)?;
     text(&mut m, 3, class_descriptor)?;
@@ -660,18 +732,7 @@ fn insert_method(
     }
     row(&mut m)?;
 
-    let mut o = slot(
-        cache.connection,
-        &mut cache.method_opcodes,
-        "jvm_method_opcodes",
-        &[
-            "file_id",
-            "class_idx",
-            "method_idx",
-            "opcode_count",
-            "opcode_hex",
-        ],
-    )?;
+    let mut o = &mut sinks.method_opcodes;
     u(&mut o, 1, file_id)?;
     u(&mut o, 2, class.this_class as u32)?;
     u(&mut o, 3, method_idx as u32)?;
@@ -687,20 +748,7 @@ fn insert_method(
     let Some(code) = &method.code else {
         return Ok(());
     };
-    let mut ci = slot(
-        cache.connection,
-        &mut cache.code_items,
-        "jvm_code_items",
-        &[
-            "file_id",
-            "class_idx",
-            "method_idx",
-            "max_stack",
-            "max_locals",
-            "code_length",
-            "exception_count",
-        ],
-    )?;
+    let mut ci = &mut sinks.code_items;
     u(&mut ci, 1, file_id)?;
     u(&mut ci, 2, class.this_class as u32)?;
     u(&mut ci, 3, method_idx as u32)?;
@@ -710,100 +758,12 @@ fn insert_method(
     u(&mut ci, 7, code.exception_count as u32)?;
     row(&mut ci)?;
 
-    let strings = slot(
-        cache.connection,
-        &mut cache.method_strings,
-        "jvm_method_strings",
-        &[
-            "method",
-            "method_class",
-            "method_name",
-            "value",
-            "file_id",
-            "class_idx",
-            "method_idx",
-            "string_cp_idx",
-        ],
-    )?;
-    let calls = slot(
-        cache.connection,
-        &mut cache.method_calls,
-        "jvm_method_calls",
-        &[
-            "method",
-            "method_class",
-            "method_name",
-            "callee",
-            "callee_class",
-            "callee_name",
-            "file_id",
-            "class_idx",
-            "method_idx",
-            "callee_cp_idx",
-        ],
-    )?;
-    let fields = slot(
-        cache.connection,
-        &mut cache.method_field_accesses,
-        "jvm_method_field_accesses",
-        &[
-            "method",
-            "method_class",
-            "method_name",
-            "field",
-            "field_class",
-            "field_name",
-            "field_type",
-            "using_type",
-            "file_id",
-            "class_idx",
-            "method_idx",
-            "field_cp_idx",
-        ],
-    )?;
-    let types = slot(
-        cache.connection,
-        &mut cache.method_used_types,
-        "jvm_method_used_types",
-        &[
-            "method",
-            "method_class",
-            "method_name",
-            "type_descriptor",
-            "type_name",
-            "file_id",
-            "class_idx",
-            "method_idx",
-            "type_cp_idx",
-        ],
-    )?;
-    let refs = slot(
-        cache.connection,
-        &mut cache.method_refs,
-        "jvm_method_refs",
-        &[
-            "file_id",
-            "class_idx",
-            "method_idx",
-            "index_kind",
-            "cp_idx",
-            "using_type",
-        ],
-    )?;
-    let numbers = slot(
-        cache.connection,
-        &mut cache.method_numbers,
-        "jvm_method_numbers",
-        &[
-            "file_id",
-            "class_idx",
-            "method_idx",
-            "opcode",
-            "number_type",
-            "long_value",
-            "double_value",
-        ],
-    )?;
+    let strings = &mut sinks.method_strings;
+    let calls = &mut sinks.method_calls;
+    let fields = &mut sinks.method_field_accesses;
+    let types = &mut sinks.method_used_types;
+    let refs = &mut sinks.method_refs;
+    let numbers = &mut sinks.method_numbers;
     for instruction in &code.instructions {
         insert_instruction(
             class,
@@ -826,7 +786,7 @@ fn insert_method(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn insert_instruction(
+fn insert_instruction<S: Sink>(
     class: &ClassFile,
     file_id: u32,
     method_idx: usize,
@@ -834,12 +794,12 @@ fn insert_instruction(
     full_descriptor: &str,
     method_name: &str,
     instruction: &JvmInstruction,
-    strings: &mut Statement,
-    calls: &mut Statement,
-    fields: &mut Statement,
-    types: &mut Statement,
-    refs: &mut Statement,
-    numbers: &mut Statement,
+    strings: &mut S,
+    calls: &mut S,
+    fields: &mut S,
+    types: &mut S,
+    refs: &mut S,
+    numbers: &mut S,
     options: &crate::dataset::LoadOptions,
 ) -> Result<()> {
     for reference in &instruction.references {
@@ -974,8 +934,8 @@ fn insert_instruction(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn insert_number(
-    statement: &mut Statement,
+fn insert_number<S: Sink>(
+    statement: &mut S,
     file_id: u32,
     class_idx: u32,
     method_idx: usize,
@@ -1030,6 +990,37 @@ mod tests {
             Some(crate::shared::sqlite::Value::Int64(value)) => *value,
             other => panic!("unexpected count for {sql}: {other:?}"),
         }
+    }
+
+    #[test]
+    fn lazy_counts_match_eager_and_materialize() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/example.jar");
+        let options = crate::dataset::LoadOptions::full();
+        let lazy = open_lazy(std::slice::from_ref(&path), options.clone()).unwrap();
+        let eager = open_dataset(std::slice::from_ref(&path), options).unwrap();
+        for table in [
+            "jvm_files",
+            "jvm_classes",
+            "jvm_methods",
+            "jvm_fields",
+            "jvm_method_calls",
+        ] {
+            let sql = format!("select count(*) from {table}");
+            assert_eq!(
+                count_of(&lazy.connection, &sql),
+                count_of(&eager.connection, &sql),
+                "{table} row counts differ"
+            );
+        }
+        // Column access materializes the lazy tables.
+        let rows = lazy
+            .connection
+            .query_batch("select descriptor from jvm_classes limit 1", 0, 10)
+            .unwrap();
+        assert!(
+            !rows.is_empty(),
+            "materialized jvm_classes returned no rows"
+        );
     }
 
     #[test]

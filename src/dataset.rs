@@ -230,6 +230,7 @@ pub fn open_interactive(paths: &[PathBuf], options: LoadOptions) -> Result<Datab
         Format::Android => crate::android::open_lazy(paths, options),
         Format::Elf => crate::elf::open_lazy(paths, options),
         Format::Macho => crate::macho::open_lazy(paths, options),
+        Format::Jvm => crate::jvm::open_lazy(paths, options),
         _ => open_dataset_with_options(paths, options),
     }
 }
@@ -244,6 +245,7 @@ pub fn open_one_shot(paths: &[PathBuf], options: LoadOptions) -> Result<Database
             Format::Android => crate::android::open_lazy(paths, options),
             Format::Elf => crate::elf::open_lazy(paths, options),
             Format::Macho => crate::macho::open_lazy(paths, options),
+            Format::Jvm => crate::jvm::open_lazy(paths, options),
             _ => open_dataset_with_options(paths, options),
         };
     }

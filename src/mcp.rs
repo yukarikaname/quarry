@@ -251,18 +251,26 @@ impl Server {
             }
             "decode" => {
                 let id = required_string(arguments, "dataset_id")?;
-                // A lazily opened Android dataset keeps no parsed DEX in
-                // memory, and decoding disassembles from the parsed form —
-                // materialize the dataset eagerly the first time a method
-                // is decoded, then swap it in for every later call.
+                // A lazily opened Android or JVM dataset keeps no parsed
+                // artifact in memory, and decoding disassembles from the
+                // parsed form — materialize the dataset eagerly the first
+                // time a method is decoded, then swap it in for later calls.
                 if let Some(paths) = self.dataset_paths.get(id).cloned() {
-                    let lazy_android = self
-                        .datasets
-                        .get(id)
-                        .map(|database| database.android.is_none())
-                        .unwrap_or(false)
-                        && crate::dataset::detect(&paths)? == crate::dataset::Format::Android;
-                    if lazy_android {
+                    let format = crate::dataset::detect(&paths)?;
+                    let lazy = match format {
+                        crate::dataset::Format::Android => self
+                            .datasets
+                            .get(id)
+                            .map(|database| database.android.is_none())
+                            .unwrap_or(false),
+                        crate::dataset::Format::Jvm => self
+                            .datasets
+                            .get(id)
+                            .map(|database| database.jvm_source.is_none())
+                            .unwrap_or(false),
+                        _ => false,
+                    };
+                    if lazy {
                         let database = crate::dataset::open_dataset_with_options(
                             &paths,
                             crate::dataset::LoadOptions::full(),
