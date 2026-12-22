@@ -1,0 +1,24 @@
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+OpName %main "main"
+OpName %square "square"
+OpName %mul "mul"
+OpName %call "call"
+%void = OpTypeVoid
+%int = OpTypeInt 32 1
+%voidfn = OpTypeFunction %void
+%intfn = OpTypeFunction %int %int
+%c = OpConstant %int 9
+%square = OpFunction %int None %intfn
+%p = OpFunctionParameter %int
+%entry1 = OpLabel
+%mul = OpIMul %int %p %p
+OpReturnValue %mul
+OpFunctionEnd
+%main = OpFunction %void None %voidfn
+%entry2 = OpLabel
+%call = OpFunctionCall %int %square %c
+OpReturn
+OpFunctionEnd
