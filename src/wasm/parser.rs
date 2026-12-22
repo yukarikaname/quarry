@@ -474,6 +474,23 @@ fn decode_instructions(bytes: &[u8]) -> Result<Vec<Instruction>> {
                 }
                 width = 1 + r.position - (pc + 1);
             }
+            0xfe => {
+                let mut r = Reader::new(bytes, pc + 1);
+                let sub = r.uleb()?;
+                // Atomic loads, stores and read-modify-write ops (sub-opcodes
+                // 0x10-0x4e, table derived from wabt) all carry a memarg.
+                // notify/wait/fence sit outside that range and are not decoded
+                // yet — reject them explicitly rather than mis-walk the stream.
+                if (0x10..=0x4e).contains(&sub) {
+                    r.uleb()?;
+                    r.uleb()?;
+                } else {
+                    return err(format!(
+                        "unsupported atomic (0xfe) sub-opcode {sub:#04x}; only atomic load/store/rmw are decoded"
+                    ));
+                }
+                width = 1 + r.position - (pc + 1);
+            }
             _ => {}
         }
         if pc + width > bytes.len() {

@@ -125,14 +125,22 @@ pub fn open_lazy(paths: &[PathBuf], options: crate::dataset::LoadOptions) -> Res
     let include_views = options.include_views;
     let paths = Arc::new(paths.to_vec());
     let build = SharedBuild::new(Box::new(move || -> Result<Vec<Arc<TableData>>> {
+        let timing = std::env::var_os("QUARRY_TIMING").is_some();
         let mut sinks = JvmSinks::vectors(JVM_TABLES);
+        let started = std::time::Instant::now();
         let inputs = read_jvm_inputs(&paths)?;
+        let t_read = started.elapsed();
+        let mut t_parse = std::time::Duration::ZERO;
+        let mut t_insert = std::time::Duration::ZERO;
         for (chunk_index, chunk) in inputs.chunks(512).enumerate() {
+            let chunk_started = std::time::Instant::now();
             let parsed = crate::shared::parallel::try_map(chunk, |input| {
                 ClassFile::parse_with_code(&input.bytes, options.prepare_code).map_err(|e| {
                     QuarryError(format!("{}!{}: {e}", input.source_path, input.entry_name))
                 })
             })?;
+            t_parse += chunk_started.elapsed();
+            let insert_started = std::time::Instant::now();
             for (offset, (input, class)) in chunk.iter().zip(parsed.iter()).enumerate() {
                 insert_class(
                     &mut sinks,
@@ -142,6 +150,16 @@ pub fn open_lazy(paths: &[PathBuf], options: crate::dataset::LoadOptions) -> Res
                     &options,
                 )?;
             }
+            t_insert += insert_started.elapsed();
+        }
+        if timing {
+            eprintln!(
+                "jvm lazy: read={:.3}s parse={:.3}s insert={:.3}s prepare_code={}",
+                t_read.as_secs_f64(),
+                t_parse.as_secs_f64(),
+                t_insert.as_secs_f64(),
+                options.prepare_code
+            );
         }
         sinks.into_tables(JVM_TABLES)
     }));
