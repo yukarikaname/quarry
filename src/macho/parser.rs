@@ -211,23 +211,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Read one NUL-terminated string from a string-table heap.
-fn heap_string(heap: &[u8], offset: u32) -> Result<String> {
-    let start = usize::try_from(offset).unwrap_or(usize::MAX);
-    if start >= heap.len() {
-        return err(format!(
-            "string offset {offset} is past the end of its heap ({} bytes)",
-            heap.len()
-        ));
-    }
-    let end = heap[start..]
-        .iter()
-        .position(|b| *b == 0)
-        .map(|p| start + p)
-        .unwrap_or(heap.len());
-    Ok(String::from_utf8_lossy(&heap[start..end]).into_owned())
-}
-
 /// Render a 16.16-packed version number (minos/sdk fields).
 fn render_version(packed: u32) -> String {
     format!(
@@ -330,7 +313,9 @@ pub struct Section {
 /// One symbol-table entry (nlist_64 / nlist).
 #[derive(Debug, Clone)]
 pub struct Symbol {
-    pub name: String,
+    /// `(name_off, name_len)` into [`MachOFile::name_arena`].
+    pub name_off: u32,
+    pub name_len: u32,
     pub value: u64,
     /// Raw `n_type` byte (binding, type bits and stab marker combined).
     pub n_type: u8,
@@ -384,6 +369,10 @@ impl MachOSlice {
 #[derive(Debug, Clone)]
 pub struct MachOFile {
     pub slices: Vec<MachOSlice>,
+    /// Symbol names, decoded from the string tables into one buffer at
+    /// parse time — a multi-million-symbol image would otherwise pay one
+    /// heap allocation per name.
+    pub name_arena: Vec<u8>,
 }
 
 const LC_SEGMENT: u32 = 0x1;
@@ -406,9 +395,17 @@ impl MachOFile {
             return err("Mach-O image is too short");
         }
         let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let mut name_arena = Vec::new();
         let slices = match magic {
             0xcffa_edfe | 0xfeed_facf | 0xcefa_edfe | 0xfeed_face => {
-                vec![parse_thin(bytes, 0, 0, bytes.len() as u64, want_symbols)?]
+                vec![parse_thin(
+                    bytes,
+                    0,
+                    0,
+                    bytes.len() as u64,
+                    want_symbols,
+                    &mut name_arena,
+                )?]
             }
             _ if fat_orientation(bytes).is_some() => {
                 let (magic64, big) = fat_orientation(bytes).expect("checked above");
@@ -442,13 +439,25 @@ impl MachOFile {
                             "fat slice {i} ({start:#x}..{end:#x}) is outside the file"
                         ));
                     }
-                    slices.push(parse_thin(bytes, i, offset, offset + size, want_symbols)?);
+                    slices.push(parse_thin(
+                        bytes,
+                        i,
+                        offset,
+                        offset + size,
+                        want_symbols,
+                        &mut name_arena,
+                    )?);
                 }
                 slices
             }
             _ => return err("not a Mach-O file (unrecognized magic)"),
         };
-        Ok(Self { slices })
+        Ok(Self { slices, name_arena })
+    }
+
+    /// The symbol's name from the file-wide arena.
+    pub fn symbol_name(&self, symbol: &Symbol) -> &str {
+        crate::shared::names::get(&self.name_arena, symbol.name_off, symbol.name_len)
     }
 }
 
@@ -466,6 +475,7 @@ fn parse_thin(
     base: u64,
     limit: u64,
     want_symbols: bool,
+    name_arena: &mut Vec<u8>,
 ) -> Result<MachOSlice> {
     let magic = u32::from_le_bytes([
         bytes[base as usize],
@@ -699,21 +709,25 @@ fn parse_thin(
                     (name_offset, value, n_type, n_sect, n_desc)
                 };
                 let _ = n_desc;
-                let name = if name_offset == 0 {
-                    String::new()
+                let (name_off, name_len) = if name_offset == 0 {
+                    (0, 0)
                 } else {
-                    heap_string(heap, name_offset)?
+                    crate::shared::names::push(heap, name_offset, name_arena)?
                 };
                 let stab = n_type & 0xe0 == 0xe0;
                 let type_bits = n_type & 0x0e;
                 let undefined = !stab && type_bits == 0x0;
                 let section_idx = if !stab && type_bits == 0xe {
                     let idx = i64::from(n_sect).checked_sub(1).ok_or_else(|| {
-                        QuarryError(format!("symbol {name} has n_sect 0 with SECT type"))
+                        QuarryError(format!(
+                            "symbol {} has n_sect 0 with SECT type",
+                            crate::shared::names::get(name_arena, name_off, name_len)
+                        ))
                     })?;
                     if usize::try_from(idx).unwrap_or(usize::MAX) >= slice.sections.len() {
                         return err(format!(
-                            "symbol {name} references section index {n_sect}, past the {} sections",
+                            "symbol {} references section index {n_sect}, past the {} sections",
+                            crate::shared::names::get(name_arena, name_off, name_len),
                             slice.sections.len()
                         ));
                     }
@@ -722,7 +736,8 @@ fn parse_thin(
                     -1
                 };
                 symbols.push(Symbol {
-                    name,
+                    name_off,
+                    name_len,
                     value,
                     n_type,
                     section_idx,

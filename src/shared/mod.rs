@@ -3,6 +3,7 @@ pub mod csv;
 pub mod database;
 pub mod json;
 pub mod mapped;
+pub mod names;
 pub mod output;
 pub mod parallel;
 pub mod sqlite;

@@ -204,10 +204,6 @@ pub fn table_wanted(options: &LoadOptions, table: &str) -> bool {
     }
 }
 
-pub fn open_dataset(paths: &[PathBuf]) -> Result<Database> {
-    open_dataset_with_options(paths, LoadOptions::full())
-}
-
 /// Materialize `output` as a persistent cache for `paths`. Every format
 /// streams its rows straight into the file, so a full build never holds the
 /// dataset in memory: peak RSS stays at parse size.
@@ -222,6 +218,19 @@ pub fn build_cache(paths: &[PathBuf], output: &Path, options: LoadOptions) -> Re
         Format::Dotnet => crate::dotnet::build_cache(paths, output, &options),
         Format::Elf => crate::elf::build_cache(paths, output, &options),
         Format::Macho => crate::macho::build_cache(paths, output, &options),
+    }
+}
+
+/// Open a dataset for interactive or agent use: the lazy formats register
+/// their tables without building (the first cell access builds once, so
+/// opening a huge binary is instant), the rest open as usual.
+pub fn open_interactive(paths: &[PathBuf], options: LoadOptions) -> Result<Database> {
+    let format = detect(paths)?;
+    match format {
+        Format::Android => crate::android::open_lazy(paths, options),
+        Format::Elf => crate::elf::open_lazy(paths, options),
+        Format::Macho => crate::macho::open_lazy(paths, options),
+        _ => open_dataset_with_options(paths, options),
     }
 }
 

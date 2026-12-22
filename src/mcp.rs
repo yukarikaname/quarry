@@ -19,6 +19,7 @@ use std::path::PathBuf;
 
 pub struct Server {
     datasets: BTreeMap<String, Database>,
+    dataset_paths: BTreeMap<String, Vec<PathBuf>>,
     input_cache: BTreeMap<String, (String, u64, u64)>,
     next_dataset: usize,
 }
@@ -27,6 +28,7 @@ impl Server {
     pub fn new() -> Self {
         Self {
             datasets: BTreeMap::new(),
+            dataset_paths: BTreeMap::new(),
             input_cache: BTreeMap::new(),
             next_dataset: 1,
         }
@@ -170,8 +172,10 @@ impl Server {
                 }
                 let id = format!("dataset-{}", self.next_dataset);
                 self.next_dataset += 1;
-                let database = crate::dataset::open_dataset(&paths)?;
+                let database =
+                    crate::dataset::open_interactive(&paths, crate::dataset::LoadOptions::full())?;
                 self.datasets.insert(id.clone(), database);
+                self.dataset_paths.insert(id.clone(), paths.clone());
                 self.input_cache.insert(key, (id.clone(), length, modified));
                 Ok(Json::object([
                     ("dataset_id", Json::String(id)),
@@ -191,6 +195,7 @@ impl Server {
             "close_dataset" => {
                 let id = required_string(arguments, "dataset_id")?;
                 let closed = self.datasets.remove(id).is_some();
+                self.dataset_paths.remove(id);
                 self.input_cache
                     .retain(|_, (cached_id, _, _)| cached_id != id);
                 Ok(Json::object([
@@ -246,6 +251,25 @@ impl Server {
             }
             "decode" => {
                 let id = required_string(arguments, "dataset_id")?;
+                // A lazily opened Android dataset keeps no parsed DEX in
+                // memory, and decoding disassembles from the parsed form —
+                // materialize the dataset eagerly the first time a method
+                // is decoded, then swap it in for every later call.
+                if let Some(paths) = self.dataset_paths.get(id).cloned() {
+                    let lazy_android = self
+                        .datasets
+                        .get(id)
+                        .map(|database| database.android.is_none())
+                        .unwrap_or(false)
+                        && crate::dataset::detect(&paths)? == crate::dataset::Format::Android;
+                    if lazy_android {
+                        let database = crate::dataset::open_dataset_with_options(
+                            &paths,
+                            crate::dataset::LoadOptions::full(),
+                        )?;
+                        self.datasets.insert(id.into(), database);
+                    }
+                }
                 let database = self
                     .datasets
                     .get(id)

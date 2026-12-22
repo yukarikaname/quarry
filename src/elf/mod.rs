@@ -375,7 +375,7 @@ fn insert_elf<B: Sink>(
                 // The column is table_name because TABLE is a reserved SQL keyword.
                 text(y, 3, table.table)?;
                 u(y, 4, table.section_idx)?;
-                text(y, 5, &symbol.name)?;
+                text(y, 5, elf.symbol_name(symbol))?;
                 wide(y, 6, symbol.value)?;
                 wide(y, 7, symbol.size)?;
                 text(y, 8, &elf.symbol_bind_name(symbol.bind))?;
@@ -413,7 +413,7 @@ fn insert_elf<B: Sink>(
                             .symbols
                             .get(usize::try_from(reloc.sym_idx).unwrap_or(usize::MAX))
                     })
-                    .map(|symbol| symbol.name.as_str())
+                    .map(|symbol| elf.symbol_name(symbol))
                     .unwrap_or("");
                 text(c, 10, symbol)?;
                 match reloc.addend {

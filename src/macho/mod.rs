@@ -337,7 +337,7 @@ fn insert_macho<B: Sink>(
                 u(y, 1, file_id)?;
                 u(y, 2, slice_idx)?;
                 u(y, 3, symbol_idx as u32)?;
-                text(y, 4, &symbol.name)?;
+                text(y, 4, macho.symbol_name(symbol))?;
                 wide(y, 5, symbol.value)?;
                 text(y, 6, &crate::macho::parser::symbol_type_name(symbol.n_type))?;
                 text(y, 7, crate::macho::parser::symbol_binding(symbol.n_type))?;

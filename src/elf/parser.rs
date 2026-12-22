@@ -341,7 +341,9 @@ pub struct SymbolTable {
 /// One symbol-table entry.
 #[derive(Debug, Clone)]
 pub struct Symbol {
-    pub name: String,
+    /// `(name_off, name_len)` into [`ElfFile::name_arena`].
+    pub name_off: u32,
+    pub name_len: u32,
     pub value: u64,
     pub size: u64,
     /// Raw `st_info` binding (0 local, 1 global, 2 weak).
@@ -424,6 +426,9 @@ pub struct ElfFile {
     pub symbol_tables: Vec<SymbolTable>,
     pub relocations: Vec<RelocationGroup>,
     pub dynamic: Vec<DynamicEntry>,
+    /// Symbol names, decoded from the string tables into one buffer at
+    /// parse time — see [`crate::shared::names`].
+    pub name_arena: Vec<u8>,
 }
 
 /// Which optional tables to parse — selective loading skips the heavy
@@ -492,8 +497,9 @@ impl ElfFile {
 
         let sections = parse_sections(bytes, little, class64, shoff, shentsize, shnum, shstrndx)?;
         let segments = parse_segments(bytes, little, class64, phoff, phentsize, phnum)?;
+        let mut name_arena = Vec::new();
         let symbol_tables = if parts.symbols {
-            parse_symbol_tables(bytes, little, class64, &sections)?
+            parse_symbol_tables(bytes, little, class64, &sections, &mut name_arena)?
         } else {
             Vec::new()
         };
@@ -521,12 +527,18 @@ impl ElfFile {
             symbol_tables,
             relocations,
             dynamic,
+            name_arena,
         })
     }
 
     /// Rendered file type (REL/EXEC/DYN/CORE).
     pub fn type_name(&self) -> String {
         elf_type(self.kind)
+    }
+
+    /// The symbol's name from the file-wide arena.
+    pub fn symbol_name(&self, symbol: &Symbol) -> &str {
+        crate::shared::names::get(&self.name_arena, symbol.name_off, symbol.name_len)
     }
 
     /// Rendered machine (x86, x86-64, arm, aarch64, ...).
@@ -728,6 +740,7 @@ fn parse_symbol_tables(
     little: bool,
     class64: bool,
     sections: &[Section],
+    name_arena: &mut Vec<u8>,
 ) -> Result<Vec<SymbolTable>> {
     let mut tables = Vec::new();
     for (section_idx, section) in sections.iter().enumerate() {
@@ -802,13 +815,14 @@ fn parse_symbol_tables(
                 )
             };
             // Index 0 is the mandated empty first symbol.
-            let name = if name_offset == 0 {
-                String::new()
+            let (name_off, name_len) = if name_offset == 0 {
+                (0, 0)
             } else {
-                heap_string(heap, u64::from(name_offset))?
+                crate::shared::names::push(heap, name_offset, name_arena)?
             };
             symbols.push(Symbol {
-                name,
+                name_off,
+                name_len,
                 value,
                 size,
                 bind,

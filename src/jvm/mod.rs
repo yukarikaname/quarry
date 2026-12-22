@@ -118,25 +118,40 @@ fn build_into(
     options: &crate::dataset::LoadOptions,
     retain: bool,
 ) -> Result<Vec<ClassFile>> {
+    let timing = std::env::var_os("QUARRY_TIMING").is_some();
+    let mut parse_time = std::time::Duration::ZERO;
+    let mut insert_time = std::time::Duration::ZERO;
     let mut retained = Vec::new();
+    let mut cache = StatementCache::new(connection);
     for (chunk_index, chunk) in inputs.chunks(512).enumerate() {
+        let parse_started = std::time::Instant::now();
         let parsed = crate::shared::parallel::try_map(chunk, |input| {
             ClassFile::parse_with_code(&input.bytes, options.prepare_code).map_err(|e| {
                 QuarryError(format!("{}!{}: {e}", input.source_path, input.entry_name))
             })
         })?;
+        parse_time += parse_started.elapsed();
+        let insert_started = std::time::Instant::now();
         for (offset, (input, class)) in chunk.iter().zip(parsed.iter()).enumerate() {
             insert_class(
-                connection,
+                &mut cache,
                 (chunk_index * 512 + offset) as u32,
                 input,
                 class,
                 options,
             )?;
         }
+        insert_time += insert_started.elapsed();
         if retain {
             retained.extend(parsed);
         }
+    }
+    if timing {
+        eprintln!(
+            "jvm timing: parse={:.3}s insert={:.3}s",
+            parse_time.as_secs_f64(),
+            insert_time.as_secs_f64(),
+        );
     }
     Ok(retained)
 }
@@ -230,8 +245,72 @@ fn create_schema(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn insert_class(
+/// Prepared statements, memoized per table. Preparing an INSERT per class
+/// or per method dominated the build — a large jar carries hundreds of
+/// thousands of them; one statement per table, reset after every row, does
+/// the same work the vector loaders do. Each statement lives in its own
+/// field so callers can hold several at once — one method body writes to
+/// six tables per instruction.
+struct StatementCache<'a> {
+    connection: &'a Connection,
+    files: Option<Statement>,
+    constant_pool: Option<Statement>,
+    classes: Option<Statement>,
+    interfaces: Option<Statement>,
+    fields: Option<Statement>,
+    methods: Option<Statement>,
+    strings: Option<Statement>,
+    method_strings: Option<Statement>,
+    method_calls: Option<Statement>,
+    method_field_accesses: Option<Statement>,
+    method_used_types: Option<Statement>,
+    method_refs: Option<Statement>,
+    method_numbers: Option<Statement>,
+    method_opcodes: Option<Statement>,
+    code_items: Option<Statement>,
+}
+
+impl<'a> StatementCache<'a> {
+    fn new(connection: &'a Connection) -> Self {
+        Self {
+            connection,
+            files: None,
+            constant_pool: None,
+            classes: None,
+            interfaces: None,
+            fields: None,
+            methods: None,
+            strings: None,
+            method_strings: None,
+            method_calls: None,
+            method_field_accesses: None,
+            method_used_types: None,
+            method_refs: None,
+            method_numbers: None,
+            method_opcodes: None,
+            code_items: None,
+        }
+    }
+}
+
+/// Prepare the slot's INSERT on first use; later calls hand back the
+/// prepared statement. A free function, not a method, so the borrow is
+/// limited to the one field the caller holds — several slots stay alive
+/// side by side inside `insert_method`.
+fn slot<'s>(
     connection: &Connection,
+    prepared: &'s mut Option<Statement>,
+    table: &'static str,
+    columns: &[&str],
+) -> Result<&'s mut Statement> {
+    if prepared.is_none() {
+        *prepared = Some(inserter(connection, table, columns)?);
+    }
+    Ok(prepared.as_mut().expect("statement was just prepared"))
+}
+
+fn insert_class(
+    cache: &mut StatementCache,
     file_id: u32,
     input: &JvmInput,
     class: &ClassFile,
@@ -258,8 +337,9 @@ fn insert_class(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let mut f = inserter(
-        connection,
+    let mut f = slot(
+        cache.connection,
+        &mut cache.files,
         "jvm_files",
         &[
             "file_id",
@@ -285,10 +365,11 @@ fn insert_class(
     row(&mut f)?;
 
     if options.include_constant_pool {
-        insert_constant_pool(connection, file_id, class)?;
+        insert_constant_pool(cache, file_id, class)?;
     }
-    let mut c = inserter(
-        connection,
+    let mut c = slot(
+        cache.connection,
+        &mut cache.classes,
         "jvm_classes",
         &[
             "file_id",
@@ -309,8 +390,9 @@ fn insert_class(
     optional_text(&mut c, 7, class.source_file.as_deref())?;
     row(&mut c)?;
 
-    let mut ci = inserter(
-        connection,
+    let mut ci = slot(
+        cache.connection,
+        &mut cache.interfaces,
         "jvm_interfaces",
         &[
             "file_id",
@@ -329,8 +411,9 @@ fn insert_class(
         row(&mut ci)?;
     }
 
-    let mut jf = inserter(
-        connection,
+    let mut jf = slot(
+        cache.connection,
+        &mut cache.fields,
         "jvm_fields",
         &[
             "file_id",
@@ -353,7 +436,12 @@ fn insert_class(
         row(&mut jf)?;
     }
 
-    let mut strings = inserter(connection, "jvm_strings", &["file_id", "cp_idx", "value"])?;
+    let mut strings = slot(
+        cache.connection,
+        &mut cache.strings,
+        "jvm_strings",
+        &["file_id", "cp_idx", "value"],
+    )?;
     for (index, entry) in class.constant_pool.iter().enumerate() {
         if let CpEntry::StringRef(_) = entry {
             u(&mut strings, 1, file_id)?;
@@ -365,7 +453,7 @@ fn insert_class(
 
     for (method_idx, method) in class.methods.iter().enumerate() {
         insert_method(
-            connection,
+            cache,
             file_id,
             class,
             method_idx,
@@ -378,9 +466,10 @@ fn insert_class(
     Ok(())
 }
 
-fn insert_constant_pool(connection: &Connection, file_id: u32, class: &ClassFile) -> Result<()> {
-    let mut s = inserter(
-        connection,
+fn insert_constant_pool(cache: &mut StatementCache, file_id: u32, class: &ClassFile) -> Result<()> {
+    let mut s = slot(
+        cache.connection,
+        &mut cache.constant_pool,
         "jvm_constant_pool",
         &[
             "file_id",
@@ -506,7 +595,7 @@ fn insert_constant_pool(connection: &Connection, file_id: u32, class: &ClassFile
 
 #[allow(clippy::too_many_arguments)]
 fn insert_method(
-    connection: &Connection,
+    cache: &mut StatementCache,
     file_id: u32,
     class: &ClassFile,
     method_idx: usize,
@@ -528,8 +617,9 @@ fn insert_method(
             String::new(),
         )
     };
-    let mut m = inserter(
-        connection,
+    let mut m = slot(
+        cache.connection,
+        &mut cache.methods,
         "jvm_methods",
         &[
             "file_id",
@@ -570,8 +660,9 @@ fn insert_method(
     }
     row(&mut m)?;
 
-    let mut o = inserter(
-        connection,
+    let mut o = slot(
+        cache.connection,
+        &mut cache.method_opcodes,
         "jvm_method_opcodes",
         &[
             "file_id",
@@ -596,8 +687,9 @@ fn insert_method(
     let Some(code) = &method.code else {
         return Ok(());
     };
-    let mut ci = inserter(
-        connection,
+    let mut ci = slot(
+        cache.connection,
+        &mut cache.code_items,
         "jvm_code_items",
         &[
             "file_id",
@@ -618,8 +710,9 @@ fn insert_method(
     u(&mut ci, 7, code.exception_count as u32)?;
     row(&mut ci)?;
 
-    let mut strings = inserter(
-        connection,
+    let strings = slot(
+        cache.connection,
+        &mut cache.method_strings,
         "jvm_method_strings",
         &[
             "method",
@@ -632,8 +725,9 @@ fn insert_method(
             "string_cp_idx",
         ],
     )?;
-    let mut calls = inserter(
-        connection,
+    let calls = slot(
+        cache.connection,
+        &mut cache.method_calls,
         "jvm_method_calls",
         &[
             "method",
@@ -648,8 +742,9 @@ fn insert_method(
             "callee_cp_idx",
         ],
     )?;
-    let mut fields = inserter(
-        connection,
+    let fields = slot(
+        cache.connection,
+        &mut cache.method_field_accesses,
         "jvm_method_field_accesses",
         &[
             "method",
@@ -666,8 +761,9 @@ fn insert_method(
             "field_cp_idx",
         ],
     )?;
-    let mut types = inserter(
-        connection,
+    let types = slot(
+        cache.connection,
+        &mut cache.method_used_types,
         "jvm_method_used_types",
         &[
             "method",
@@ -681,8 +777,9 @@ fn insert_method(
             "type_cp_idx",
         ],
     )?;
-    let mut refs = inserter(
-        connection,
+    let refs = slot(
+        cache.connection,
+        &mut cache.method_refs,
         "jvm_method_refs",
         &[
             "file_id",
@@ -693,8 +790,9 @@ fn insert_method(
             "using_type",
         ],
     )?;
-    let mut numbers = inserter(
-        connection,
+    let numbers = slot(
+        cache.connection,
+        &mut cache.method_numbers,
         "jvm_method_numbers",
         &[
             "file_id",
@@ -715,12 +813,12 @@ fn insert_method(
             full_descriptor,
             name,
             instruction,
-            &mut strings,
-            &mut calls,
-            &mut fields,
-            &mut types,
-            &mut refs,
-            &mut numbers,
+            strings,
+            calls,
+            fields,
+            types,
+            refs,
+            numbers,
             options,
         )?;
     }
