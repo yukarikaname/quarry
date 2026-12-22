@@ -1,10 +1,23 @@
 //! CPython wordcode decoding and dis-style rendering.
 
 use crate::error::{QuarryError, Result, err};
-use crate::python::opcodes::{EXTENDED_ARG, HAVE_ARGUMENT, info};
-use crate::python::parser::{CodeObject, Instruction, Layout, MarshalValue, Number, Reference};
+use crate::python::opcodes::{self, info};
+use crate::python::parser::{CodeObject, Instruction, MarshalValue, Number, Reference};
+
+/// The wordcode table for a code object's CPython version. Opcode numbers,
+/// HAVE_ARGUMENT/EXTENDED_ARG and inline-cache counts all shift between
+/// versions, so a missing table is an explicit error, never a guess.
+fn table_for(code: &CodeObject) -> Result<&'static opcodes::VersionTable> {
+    opcodes::table(code.version.0, code.version.1).ok_or_else(|| {
+        QuarryError(format!(
+            "no opcode table for Python {}.{}",
+            code.version.0, code.version.1
+        ))
+    })
+}
 
 pub fn decode_instructions(code: &CodeObject) -> Result<Vec<Instruction>> {
+    let table = table_for(code)?;
     let bytes = &code.bytecode;
     if bytes.len() % 2 != 0 {
         return err("CPython wordcode length is odd");
@@ -17,9 +30,13 @@ pub fn decode_instructions(code: &CodeObject) -> Result<Vec<Instruction>> {
     while pc < bytes.len() {
         let opcode = bytes[pc];
         let raw_arg = bytes[pc + 1];
-        let (_, cache_entries) = info(opcode)
-            .ok_or_else(|| QuarryError(format!("unknown CPython opcode {opcode} at pc {pc}")))?;
-        let is_extended = opcode == EXTENDED_ARG;
+        let (op_name, cache_entries) = info(table, opcode).ok_or_else(|| {
+            QuarryError(format!(
+                "unknown CPython opcode {opcode} for Python {}.{} at pc {pc}",
+                code.version.0, code.version.1
+            ))
+        })?;
+        let is_extended = opcode == table.extended_arg;
         if is_extended {
             extended = (extended << 8) | raw_arg as u32;
         }
@@ -33,9 +50,8 @@ pub fn decode_instructions(code: &CodeObject) -> Result<Vec<Instruction>> {
         }
         let mut references = Vec::new();
         let mut number = None;
-        let op_name = info(opcode).unwrap().0;
         match op_name {
-            "LOAD_CONST" => {
+            "LOAD_CONST" | "RETURN_CONST" => {
                 references.push(Reference {
                     kind: "const",
                     index: arg,
@@ -70,7 +86,8 @@ pub fn decode_instructions(code: &CodeObject) -> Result<Vec<Instruction>> {
                 })
             }
             "LOAD_GLOBAL" => {
-                let index = if code.nlocals.is_none() {
+                // 3.11+ packs a "push NULL" flag into the low oparg bit.
+                let index = if code.version >= (3, 11) {
                     arg >> 1
                 } else {
                     arg
@@ -112,9 +129,17 @@ pub fn decode_instructions(code: &CodeObject) -> Result<Vec<Instruction>> {
             }
             "CALL" | "CALL_FUNCTION" | "CALL_METHOD" | "CALL_KW" | "CALL_FUNCTION_EX"
             | "INSTRUMENTED_CALL" => {
+                // <=3.10 packs the positional-argument count into the low
+                // byte of CALL_FUNCTION's oparg (the high byte is the
+                // keyword count); 3.11+ CALL carries a plain count.
+                let index = if op_name == "CALL_FUNCTION" && code.version < (3, 11) {
+                    arg & 0xff
+                } else {
+                    arg
+                };
                 references.push(Reference {
                     kind: "call",
-                    index: arg,
+                    index,
                     name: last_global.take(),
                 });
             }
@@ -191,7 +216,7 @@ pub fn decode_code(code: &CodeObject) -> Result<String> {
         output.push_str(&format!(
             "{:>4}: {:<36} {}\n",
             instruction.pc,
-            op_name(instruction.opcode),
+            op_name(code.version, instruction.opcode),
             argrepr(code, &instruction)?
         ));
     }
@@ -199,8 +224,11 @@ pub fn decode_code(code: &CodeObject) -> Result<String> {
 }
 
 pub fn argrepr(code: &CodeObject, instruction: &Instruction) -> Result<String> {
+    let table = table_for(code)?;
     let mut parts = Vec::new();
-    if instruction.opcode >= HAVE_ARGUMENT && (instruction.raw_arg != 0 || instruction.arg != 0) {
+    if instruction.opcode >= table.have_argument
+        && (instruction.raw_arg != 0 || instruction.arg != 0)
+    {
         parts.push(instruction.arg.to_string());
     }
     for reference in &instruction.references {
@@ -222,8 +250,12 @@ pub fn argrepr(code: &CodeObject, instruction: &Instruction) -> Result<String> {
     }
     if let Some(number) = &instruction.number {
         if instruction.opcode != 0 {
-            // LOAD_SMALL_INT already has its numeric arg above; do not duplicate.
-            if info(instruction.opcode).unwrap().0 != "LOAD_SMALL_INT" {
+            // The constant repr and LOAD_SMALL_INT's numeric arg already
+            // show the value; do not duplicate it.
+            let has_const_ref = instruction.references.iter().any(|r| r.kind == "const");
+            let is_small_int =
+                info(table, instruction.opcode).is_some_and(|info| info.0 == "LOAD_SMALL_INT");
+            if !has_const_ref && !is_small_int {
                 parts.push(format!("({})", number.long_value));
             }
         }
@@ -231,8 +263,10 @@ pub fn argrepr(code: &CodeObject, instruction: &Instruction) -> Result<String> {
     Ok(parts.join(" "))
 }
 
-pub fn op_name(opcode: u8) -> &'static str {
-    info(opcode).map_or("UNKNOWN_OPCODE", |info| info.0)
+pub fn op_name(version: (u8, u8), opcode: u8) -> &'static str {
+    opcodes::table(version.0, version.1)
+        .and_then(|table| info(table, opcode))
+        .map_or("UNKNOWN_OPCODE", |info| info.0)
 }
 
 pub fn value_repr(value: &MarshalValue) -> String {
@@ -257,9 +291,4 @@ pub fn value_repr(value: &MarshalValue) -> String {
         MarshalValue::Ref(index) => format!("ref[{index}]"),
         MarshalValue::Other(value) => value.clone(),
     }
-}
-
-#[allow(dead_code)]
-fn _layout_name(layout: Layout) -> &'static str {
-    layout.name()
 }

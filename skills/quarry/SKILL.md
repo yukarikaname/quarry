@@ -67,7 +67,10 @@ Android DEX/APK, JVM, WebAssembly, SPIR-V, CPython, .NET, ELF, Mach-O.
 - Unsupported inputs fail with explicit errors; nothing is silently
   misparsed. ELF and Mach-O have no disassembler (metadata only).
   WebAssembly decodes SIMD and atomic load/store/rmw; atomic notify/wait/fence
-  are not decoded yet and error explicitly.
+  are not decoded yet and error explicitly. CPython .pyc covers 3.9 through
+  3.15 with per-version wordcode tables (each verified instruction-for-
+  instruction against that interpreter's own `dis`); other versions fail
+  explicitly on the pyc magic number.
 - `.NET` `v_calls` carries IL-level call edges (caller is
   `dotnet_methods.method_idx`); per-method local variable types live in
   `dotnet_locals`; string literals live in `dotnet_user_strings` (the

@@ -162,9 +162,10 @@ fn insert_file(
         &mut f,
         6,
         &format!(
-            "{} / opcode {}",
+            "{} / python {}.{}",
             file.layout.name(),
-            crate::python::opcodes::HOST_VERSION
+            file.code.version.0,
+            file.code.version.1
         ),
     )?;
     row(&mut f)?;
@@ -190,7 +191,10 @@ fn insert_code(
     include_opcode_hex: bool,
 ) -> Result<()> {
     debug_assert_eq!(code.localspluskinds.len(), code.localsplusnames.len());
-    debug_assert!(!code.linetable.is_empty());
+    if code.version >= (3, 11) {
+        // 3.11+ linetables always carry at least the RESUME position.
+        debug_assert!(!code.linetable.is_empty());
+    }
     let instructions = decode_instructions(code)?;
     let mut c = inserter(
         connection,
@@ -327,7 +331,7 @@ fn insert_code(
         u(&mut ins, 2, code_idx as u32)?;
         u(&mut ins, 3, instruction.pc as u32)?;
         u(&mut ins, 4, instruction.opcode as u32)?;
-        text(&mut ins, 5, op_name(instruction.opcode))?;
+        text(&mut ins, 5, op_name(code.version, instruction.opcode))?;
         u(&mut ins, 6, instruction.raw_arg as u32)?;
         u(&mut ins, 7, instruction.arg)?;
         text(&mut ins, 8, &argrepr(code, instruction)?)?;
@@ -402,7 +406,12 @@ fn insert_code(
     u(&mut ci, 1, file_id)?;
     u(&mut ci, 2, code_idx as u32)?;
     u(&mut ci, 3, code.bytecode.len() as u32)?;
-    u(&mut ci, 4, code.localsplusnames.len() as u32)?;
+    // Legacy layouts carry nlocals; 3.11+ carry the localsplus name list.
+    u(
+        &mut ci,
+        4,
+        code.nlocals.unwrap_or(code.localsplusnames.len() as u32),
+    )?;
     u(&mut ci, 5, code.exceptiontable.len() as u32)?;
     row(&mut ci)?;
 

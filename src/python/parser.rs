@@ -5,15 +5,29 @@ use crate::error::{QuarryError, Result, err};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Layout {
     Modern311Plus,
-    Legacy310,
+    Legacy310AndBelow,
 }
 
 impl Layout {
     pub fn name(self) -> &'static str {
         match self {
             Self::Modern311Plus => "3.11+",
-            Self::Legacy310 => "3.10",
+            Self::Legacy310AndBelow => "<=3.10",
         }
+    }
+}
+
+/// Map a pyc magic number (the leading u16 of the header) to a CPython
+/// (major, minor). 3.9 and 3.10 each shipped a single magic; from 3.11 on,
+/// every series starts at 2900 + 50*minor (the rule documented in CPython's
+/// `importlib._bootstrap_external`). Magics outside the covered range are
+/// rejected explicitly rather than guessed at.
+pub fn version_from_magic(magic: u16) -> Option<(u8, u8)> {
+    match magic {
+        3425 => Some((3, 9)),
+        3439 => Some((3, 10)),
+        3450..=3699 => Some((3, ((magic - 2900) / 50) as u8)),
+        _ => None,
     }
 }
 
@@ -37,6 +51,9 @@ pub enum MarshalValue {
 
 #[derive(Clone, Debug)]
 pub struct CodeObject {
+    /// The CPython (major, minor) that compiled this code object; selects
+    /// the wordcode table for disassembly.
+    pub version: (u8, u8),
     pub argcount: u32,
     pub posonlyargcount: u32,
     pub kwonlyargcount: u32,
@@ -72,32 +89,37 @@ impl PycFile {
         if bytes.len() < 16 {
             return err("PYC file is shorter than its 16-byte header");
         }
-        let magic = u32::from_le_bytes(bytes[..4].try_into().unwrap());
-        let flags = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-        let payload = &bytes[16..];
-        let mut reasons = Vec::new();
-        for layout in [Layout::Modern311Plus, Layout::Legacy310] {
-            let mut reader = Reader::new(payload, layout);
-            match reader.value() {
-                Ok(MarshalValue::Code(code)) if reader.position == payload.len() => {
-                    return Ok(Self {
-                        magic,
-                        flags,
-                        layout,
-                        code: *code,
-                    });
-                }
-                Ok(_) => reasons.push(format!(
-                    "{}: trailing bytes or non-code root",
-                    layout.name()
-                )),
-                Err(error) => reasons.push(format!("{}: {error}", layout.name())),
-            }
+        if bytes[2] != 0x0d || bytes[3] != 0x0a {
+            return err("not a CPython .pyc file (magic trailer is not CR LF)");
         }
-        err(format!(
-            "unsupported or corrupt CPython marshal/code-object layout: {}",
-            reasons.join("; ")
-        ))
+        let magic = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        let magic16 = u16::from_le_bytes(bytes[..2].try_into().unwrap());
+        let flags = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let version = version_from_magic(magic16).ok_or_else(|| {
+            QuarryError(format!(
+                "unsupported CPython pyc magic {magic16} (quarry covers 3.9 through 3.15)"
+            ))
+        })?;
+        let layout = if version >= (3, 11) {
+            Layout::Modern311Plus
+        } else {
+            Layout::Legacy310AndBelow
+        };
+        let payload = &bytes[16..];
+        let mut reader = Reader::new(payload, version, layout);
+        match reader.value() {
+            Ok(MarshalValue::Code(code)) if reader.position == payload.len() => Ok(Self {
+                magic,
+                flags,
+                layout,
+                code: *code,
+            }),
+            Ok(_) => err(format!(
+                "{} layout: trailing bytes after the code object, or the root value is not code",
+                layout.name()
+            )),
+            Err(error) => err(format!("{} layout: {error}", layout.name())),
+        }
     }
 }
 
@@ -129,16 +151,18 @@ pub struct Number {
 struct Reader<'a> {
     bytes: &'a [u8],
     position: usize,
+    version: (u8, u8),
     layout: Layout,
     depth: usize,
     references: Vec<MarshalValue>,
 }
 
 impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8], layout: Layout) -> Self {
+    fn new(bytes: &'a [u8], version: (u8, u8), layout: Layout) -> Self {
         Self {
             bytes,
             position: 0,
+            version,
             layout,
             depth: 0,
             references: Vec::new(),
@@ -373,7 +397,7 @@ impl<'a> Reader<'a> {
         let argcount = self.u32()?;
         let posonlyargcount = self.u32()?;
         let kwonlyargcount = self.u32()?;
-        let nlocals = if self.layout == Layout::Legacy310 {
+        let nlocals = if self.layout == Layout::Legacy310AndBelow {
             Some(self.u32()?)
         } else {
             None
@@ -415,13 +439,19 @@ impl<'a> Reader<'a> {
             MarshalValue::String(value) => value,
             other => return err(format!("name is not string: {other:?}")),
         };
-        let qualname = match self.resolved()? {
-            MarshalValue::String(value) => value,
-            MarshalValue::Ref(index) => match self.references.get(index as usize) {
-                Some(MarshalValue::String(value)) => value.clone(),
-                _ => format!("ref[{index}]"),
-            },
-            other => return err(format!("qualname is not string: {other:?}")),
+        // 3.11 added co_qualname to the marshal stream; before that the code
+        // object has no qualname, so fall back to the plain name.
+        let qualname = if self.layout == Layout::Legacy310AndBelow {
+            name.clone()
+        } else {
+            match self.resolved()? {
+                MarshalValue::String(value) => value,
+                MarshalValue::Ref(index) => match self.references.get(index as usize) {
+                    Some(MarshalValue::String(value)) => value.clone(),
+                    _ => format!("ref[{index}]"),
+                },
+                other => return err(format!("qualname is not string: {other:?}")),
+            }
         };
         self.debug("metadata")?;
         let firstlineno = self.u32()?;
@@ -438,6 +468,7 @@ impl<'a> Reader<'a> {
             Vec::new()
         };
         Ok(CodeObject {
+            version: self.version,
             argcount,
             posonlyargcount,
             kwonlyargcount,
@@ -485,7 +516,7 @@ mod tests {
         // None, small int 2, None. Real 3.15 stdlib bytecode (argparse.pyc)
         // carries slice constants this way.
         let bytes = [b':', b'N', b'i', 2, 0, 0, 0, b'N'];
-        let mut reader = Reader::new(&bytes, Layout::Modern311Plus);
+        let mut reader = Reader::new(&bytes, (3, 15), Layout::Modern311Plus);
         let value = reader.value().unwrap();
         match value {
             MarshalValue::Slice(start, stop, step) => {
@@ -521,5 +552,73 @@ mod tests {
         assert_eq!(code_objects[1].name, "main");
         assert_eq!(code_objects[1].bytecode.len(), 66);
         assert_eq!(code_objects[1].names, ["print", "square"]);
+    }
+
+    #[test]
+    fn version_from_magic_covers_known_series() {
+        // One shipped magic per series for 3.9/3.10; 2900 + 50*minor starts
+        // every 3.11+ series (the rule from CPython's importlib bootstrap).
+        assert_eq!(version_from_magic(3425), Some((3, 9)));
+        assert_eq!(version_from_magic(3439), Some((3, 10)));
+        assert_eq!(version_from_magic(3495), Some((3, 11)));
+        assert_eq!(version_from_magic(3531), Some((3, 12)));
+        assert_eq!(version_from_magic(3571), Some((3, 13)));
+        assert_eq!(version_from_magic(3627), Some((3, 14)));
+        assert_eq!(version_from_magic(3666), Some((3, 15)));
+        assert_eq!(version_from_magic(3450), Some((3, 11)));
+        assert_eq!(version_from_magic(3699), Some((3, 15)));
+        // Outside the covered range: explicit rejection, never a guess.
+        assert_eq!(version_from_magic(3394), None); // 3.7
+        assert_eq!(version_from_magic(3413), None); // 3.8
+        assert_eq!(version_from_magic(3700), None); // 3.16, no table yet
+    }
+
+    #[test]
+    fn parses_every_supported_python_version() {
+        let fixtures = [
+            ("example39.pyc", (3, 9), Layout::Legacy310AndBelow),
+            ("example310.pyc", (3, 10), Layout::Legacy310AndBelow),
+            ("example311.pyc", (3, 11), Layout::Modern311Plus),
+            ("example312.pyc", (3, 12), Layout::Modern311Plus),
+            ("example313.pyc", (3, 13), Layout::Modern311Plus),
+            ("example314.pyc", (3, 14), Layout::Modern311Plus),
+            ("example.pyc", (3, 15), Layout::Modern311Plus),
+        ];
+        for (name, version, layout) in fixtures {
+            let bytes = std::fs::read(format!(
+                "{}/tests/fixtures/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let file = PycFile::parse(&bytes).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(file.code.version, version, "{name}");
+            assert_eq!(file.layout, layout, "{name}");
+            assert_eq!(file.code.name, "<module>", "{name}");
+            // Full instruction decode must succeed for every supported version.
+            let instructions = crate::python::dis::decode_instructions(&file.code)
+                .unwrap_or_else(|error| panic!("{name} decode: {error}"));
+            assert!(!instructions.is_empty(), "{name} decoded no instructions");
+        }
+    }
+
+    #[test]
+    fn legacy_layout_falls_back_qualname_to_name() {
+        // 3.9/3.10 marshal has no qualname; the parser must fall back to the
+        // plain name instead of desynchronizing the stream.
+        let bytes = std::fs::read(format!(
+            "{}/tests/fixtures/example39.pyc",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        let file = PycFile::parse(&bytes).unwrap();
+        fn walk(code: &CodeObject) {
+            assert_eq!(code.qualname, code.name, "qualname of {}", code.name);
+            for value in &code.consts {
+                if let MarshalValue::Code(child) = value {
+                    walk(child);
+                }
+            }
+        }
+        walk(&file.code);
     }
 }

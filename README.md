@@ -113,7 +113,7 @@ directory.
 | JVM .class/.jar | constant pool, methods, fields, wordcode refs | javap-style |
 | WebAssembly | sections, calls, globals, constants | WAT-style |
 | SPIR-V | types, constants, entry points, functions | SPIR-V text |
-| CPython .pyc (3.11+) | code objects, wordcode, inline caches | `dis`-style |
+| CPython .pyc (3.9–3.15) | code objects, wordcode, inline caches | `dis`-style |
 | .NET PE/CLI | 43 ECMA-335 tables, IL call edges, signatures, locals, #US strings | CIL |
 | ELF 32/64, both endiannesses | symbols, relocations, dynamic tags | metadata only |
 | Mach-O fat/thin | per-slice load commands, segments, sections, symbols | metadata only |
