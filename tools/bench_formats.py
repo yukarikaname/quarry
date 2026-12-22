@@ -149,7 +149,7 @@ TARGETS = [
         [("otool -l", ["otool", "-l", None])],
     ),
     (
-        ".NET Newtonsoft.Json.dll (700KB)",
+        ".NET Newtonsoft.Json.dll (706KB)",
         NEWTONSOFT,
         "select count(*) from dotnet_methods",
         ["dotnet_methods", "dotnet_user_strings", "dotnet_method_calls"],
@@ -206,7 +206,7 @@ TARGETS = [
         ],
     ),
     (
-        "JVM android.jar (43MB, 6.4k classes)",
+        "JVM android.jar (46MB, 6.4k classes)",
         resolve_android_jar(),
         "select count(*) from jvm_classes",
         ["jvm_classes", "jvm_methods", "jvm_fields"],

@@ -132,15 +132,15 @@ latency and peak RSS; corpus and tool paths come from the environment
 
 | Input | quarry cold | Reference tool | Result |
 |---|---|---|---|
-| WASM ffmpeg.wasm (30 MB, SIMD+atomics) | 3.8 ms | wasm-objdump -h 12 ms | 3.2x |
-| Vulkan shader benchmark-large.spv (1.2 MB) | 2.8 ms | spirv-dis 32.2 ms | 11.5x |
-| Newtonsoft.Json.dll (694 KB) | 6.7 ms | ikdasm 437 ms | 65x |
-| JVM android.jar (43 MB, 6.4k classes) | 3.6 ms | — (javap has no batch mode) | absolute |
-| DEX classes.dex (9.4 MB) | 2.6 ms | dexsql 7.6 ms | 2.9x |
-| Telegram.apk (98 MB, 4 DEX, 148k methods) | 3.8 ms | dexsql 23.6 ms | 6.2x |
-| ELF libavcodec.so (12 MB, stripped) | 1.9 ms | objdump -t 3.6 ms | 1.9x |
-| ELF libc++_shared.so (8.9 MB, NDK, unstripped) | 4.1 ms | objdump -t 6.1 ms | 1.5x |
-| Mach-O dyld (4.0 MB fat, 3 slices) | 1.8 ms | otool -l 5.0 ms | 2.8x |
+| WASM ffmpeg.wasm (30 MB, SIMD+atomics) | 3.1 ms | wasm-objdump -h 10.6 ms | 3.4x |
+| Vulkan shader benchmark-large.spv (1.2 MB) | 4.3 ms | spirv-dis 37.6 ms | 8.7x |
+| Newtonsoft.Json.dll (706 KB) | 9.3 ms | ikdasm 484.5 ms | 52x |
+| JVM android.jar (46 MB, 6.4k classes) | 3.3 ms | — (javap has no batch mode) | absolute |
+| DEX classes.dex (9.4 MB) | 3.5 ms | dexsql 9.5 ms | 2.7x |
+| Telegram.apk (98 MB, 4 DEX, 148k methods) | 4.5 ms | dexsql 26.1 ms | 5.8x |
+| ELF libavcodec.so (12 MB, stripped) | 2.9 ms | objdump -t 5.4 ms | 1.9x |
+| ELF libc++_shared.so (8.9 MB, NDK, unstripped) | 5.2 ms | objdump -t 8.4 ms | 1.6x |
+| Mach-O dyld (4.0 MB fat, 3 slices) | 2.8 ms | otool -l 6.7 ms | 2.4x |
 
 Cold opens are lazy where the format allows: a scan that never reads a cell is
 answered from headers alone (DEX `method_ids` counts over a prefix-inflated zip
@@ -151,8 +151,8 @@ recipe. NTE.app (556 MB UE5 arm64, 2.3M symbols): `count(*)` in 17 ms instead
 of 1025 ms.
 
 The persistent cache is where the relational layer pays off. Telegram
-`prepare-cache`: 9.5 s into a 2.1 GB, 33-table file (18.1M debug line entries,
-opcode hex, locals, manifest, resources) at **181 MB peak RSS** — rows stream
+`prepare-cache`: 10.4 s into a 2.1 GB, 33-table file (18.1M debug line entries,
+opcode hex, locals, manifest, resources) at **180 MB peak RSS** — rows stream
 into the file, instructions decode on demand and are never held. Warm
 `query-cache` on the same count: 7.6 ms vs dexsql's 193.8 ms.
 
