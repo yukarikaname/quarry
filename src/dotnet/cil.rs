@@ -9,7 +9,7 @@
 //! The opcode table is generated from the Mono.Cecil opcode definitions
 //! (ECMA-335 conformant); 191 one-byte and 28 two-byte opcodes are covered.
 
-use crate::dotnet::parser::{Cell, DotnetAssembly, MethodBody, compressed_u32};
+use crate::dotnet::parser::{Cell, DotnetAssembly, MethodBody};
 use crate::error::{QuarryError, Result, err};
 use std::fmt::Write as _;
 
@@ -198,8 +198,11 @@ fn one_byte_opcode(byte: u8) -> Option<(&'static str, Operand)> {
         0xa0 => Some(("stelem.r4", Operand::InlineNone)),
         0xa1 => Some(("stelem.r8", Operand::InlineNone)),
         0xa2 => Some(("stelem.ref", Operand::InlineNone)),
-        0xa3 => Some(("ldelem.any", Operand::InlineType)),
-        0xa4 => Some(("stelem.any", Operand::InlineType)),
+        // ECMA-335 Table III.1: 0xA3/0xA4 are plain `ldelem`/`stelem` (the
+        // ".any" suffix belongs to unbox.any only); dotnet/runtime's
+        // opcode.def and ikdasm agree.
+        0xa3 => Some(("ldelem", Operand::InlineType)),
+        0xa4 => Some(("stelem", Operand::InlineType)),
         0xa5 => Some(("unbox.any", Operand::InlineType)),
         0xb3 => Some(("conv.ovf.i1", Operand::InlineNone)),
         0xb4 => Some(("conv.ovf.u1", Operand::InlineNone)),
@@ -352,18 +355,28 @@ fn render_operand(
             Ok((format!(" IL_{target:04X}"), pc + 4))
         }
         Operand::InlineSwitch => {
-            let mut cursor = pc;
-            let count = compressed_u32(code, &mut cursor)?;
-            if count > 4096 {
-                return err(format!("switch target count {count} is implausibly large"));
-            }
-            let mut targets = Vec::with_capacity(count as usize);
+            // ECMA-335 III.1.5 stores the switch target count as a plain
+            // uint32 — both Microsoft's csc and Mono emit it uncompressed
+            // (verified byte-for-byte against ikdasm on mscorlib and
+            // Newtonsoft.Json). A compressed read desynchronizes the stream.
+            let count = read_u32(code, pc)?;
+            let target_bytes = (count as u64)
+                .checked_mul(4)
+                .filter(|bytes| *bytes <= (code.len() - pc - 4) as u64)
+                .ok_or_else(|| {
+                    QuarryError(format!(
+                        "switch target count {count} exceeds the method body"
+                    ))
+                })?;
+            // Every delta is relative to the end of the whole switch
+            // instruction: opcode + u32 count + the target table.
+            let instruction_end = il_offset + 5 + 4 * count as usize;
+            let mut cursor = pc + 4;
+            let mut targets = Vec::with_capacity(target_bytes as usize);
             for _ in 0..count {
                 let delta = read_i32(code, cursor)?;
                 cursor += 4;
-                // Each delta is relative to the instruction after the whole
-                // switch operand.
-                targets.push((il_offset + cursor) as i64 + i64::from(delta));
+                targets.push(instruction_end as i64 + i64::from(delta));
             }
             let list = targets
                 .iter()
@@ -480,12 +493,17 @@ fn operand_size(code: &[u8], operand: Operand, pc: usize) -> Result<usize> {
         | Operand::InlineString => 4,
         Operand::InlineI8 | Operand::InlineR => 8,
         Operand::InlineSwitch => {
-            let mut cursor = pc;
-            let count = compressed_u32(code, &mut cursor)?;
-            if count > 4096 {
-                return err(format!("switch target count {count} is implausibly large"));
-            }
-            (cursor - pc) + 4 * count as usize
+            // Plain uint32 count, like [`Operand::InlineSwitch`] rendering.
+            let count = read_u32(code, pc)?;
+            let target_bytes = (count as u64)
+                .checked_mul(4)
+                .filter(|bytes| *bytes <= (code.len() - pc - 4) as u64)
+                .ok_or_else(|| {
+                    QuarryError(format!(
+                        "switch target count {count} exceeds the method body"
+                    ))
+                })?;
+            4 + target_bytes as usize
         }
     })
 }
@@ -593,6 +611,27 @@ fn resolve_method(assembly: &DotnetAssembly, token: u32) -> String {
             let name = cell_string(assembly, cells.get(1));
             let class = resolve_coded(assembly, cells.first());
             format!("{class}::{name}")
+        }
+        // MethodSpec is a generic instantiation: render through to the
+        // underlying MethodDef/MemberRef so call sites show the real callee,
+        // mirroring `collect_call_edges`.
+        0x2B => {
+            if let Some(Cell::Coded(_, tag, index)) = assembly
+                .table(0x2B)
+                .get(row - 1)
+                .and_then(|cells| cells.first())
+                && *index > 0
+            {
+                let underlying = match *tag {
+                    0 => Some((0x06u32 << 24) | *index),
+                    1 => Some((0x0Au32 << 24) | *index),
+                    _ => None,
+                };
+                if let Some(underlying) = underlying {
+                    return resolve_method(assembly, underlying);
+                }
+            }
+            format!("methodspec[{}]", row - 1)
         }
         _ => format!("0x{token:08X}"),
     }
@@ -792,61 +831,73 @@ mod tests {
         assert_eq!(escape_string("a\"b\\c\n"), "a\\\"b\\\\c\\n");
     }
 
-    /// Cross-checked line by line against `monodis` output for this method
-    /// (System.Drawing.Primitives.dll, SR::Format): instruction offsets,
-    /// branch targets, ldstr text, and resolved tokens all match; monodis
-    /// additionally prints full signatures, which this decoder omits.
-    #[test]
-    fn decodes_real_method_matching_monodis() {
-        let path = "/Users/yukari/actions-runners/xcode-skills/bin/System.Drawing.Primitives.dll";
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(_) => return,
-        };
-        let assembly = crate::dotnet::parser::DotnetAssembly::parse(&bytes).unwrap();
-        for (row, cells) in assembly.table(0x06).iter().enumerate() {
-            if let Some(crate::dotnet::parser::Cell::U4(rva)) = cells.first() {
-                if *rva == 0x1cedc {
-                    let body = assembly.method_body(&bytes, row).unwrap();
-                    let mut out = String::new();
-                    decode_method(&assembly, &body, &mut out).unwrap();
-                    assert!(
-                        out.contains("IL_0000: call System.SR::UsingResourceKeys\n"),
-                        "{out}"
-                    );
-                    assert!(out.contains("IL_0005: brfalse.s IL_0020\n"), "{out}");
-                    assert!(out.contains("IL_0007: ldstr \", \"\n"), "{out}");
-                    assert!(out.contains("IL_001A: call System.String::Join\n"), "{out}");
-                    assert!(out.contains("IL_001F: ret\n"), "{out}");
-                    assert!(
-                        out.contains("IL_0022: call System.String::Format\n"),
-                        "{out}"
-                    );
-                    return;
-                }
-            }
+    /// Real .NET assemblies come from the bench corpus via the environment:
+    /// `QUARRY_BENCH_INPUTS` (holds `dotnet/mscorlib.dll`, a Mono build) and
+    /// `QUARRY_BENCH_NEWTONSOFT` (a Microsoft-built assembly). Without them
+    /// the corpus tests skip cleanly.
+    fn corpus_assemblies() -> Vec<std::path::PathBuf> {
+        let mut paths = Vec::new();
+        if let Ok(inputs) = std::env::var("QUARRY_BENCH_INPUTS") {
+            paths.push(std::path::PathBuf::from(inputs).join("dotnet/mscorlib.dll"));
         }
-        panic!("method at RVA 0x1cedc not found");
+        if let Ok(newtonsoft) = std::env::var("QUARRY_BENCH_NEWTONSOFT") {
+            paths.push(std::path::PathBuf::from(newtonsoft));
+        }
+        paths.retain(|path| path.exists());
+        paths
+    }
+
+    /// Regression: the switch target count is a plain uint32, not a
+    /// compressed integer — a compressed read desynchronizes the stream at
+    /// the first switch. Ground truth verified instruction-for-instruction
+    /// against ikdasm for this Mono-built method (fixed corpus file): the
+    /// first switch carries five targets and the method holds 644
+    /// instructions.
+    #[test]
+    fn decodes_switch_targets_as_plain_uint32_counts() {
+        let paths = corpus_assemblies();
+        let path = paths
+            .iter()
+            .find(|path| path.ends_with("mscorlib.dll"))
+            .cloned();
+        let Some(path) = path else {
+            eprintln!("skipping: no mscorlib corpus (set QUARRY_BENCH_INPUTS)");
+            return;
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        let assembly = crate::dotnet::parser::DotnetAssembly::parse(&bytes).unwrap();
+        let row = crate::dotnet::find_method(&assembly, "Tokenizer.GetTokens").unwrap();
+        let body = assembly.method_body(&bytes, row).unwrap();
+        let mut out = String::new();
+        decode_method(&assembly, &body, &mut out).unwrap();
+        assert!(
+            out.contains("IL_0419: switch (IL_0026 IL_0477 IL_062F IL_062F IL_0026)"),
+            "switch targets differ from the ikdasm ground truth:\n{out}"
+        );
+        assert_eq!(
+            out.lines().count(),
+            644,
+            "instruction count differs from the ikdasm-verified stream"
+        );
     }
 
     /// Every method body of every real assembly must decode without hitting
-    /// an unknown opcode; this exercises the full opcode table.
+    /// an unknown opcode; this exercises the full opcode table. Both corpus
+    /// assemblies are switch-heavy, so a stream desynchronization would
+    /// almost surely surface as an unknown-opcode error here.
     #[test]
     fn decodes_every_method_body_of_real_assemblies() {
-        let paths = [
-            "/Users/yukari/actions-runners/xcode-skills/bin/System.Drawing.Primitives.dll",
-            "/Applications/osu!.app/Contents/MacOS/osu!.dll",
-            "/Applications/osu!.app/Contents/MacOS/Microsoft.CSharp.dll",
-            "/Users/yukari/actions-runners/xcode-skills/bin/System.Collections.NonGeneric.dll",
-        ];
+        let paths = corpus_assemblies();
+        if paths.is_empty() {
+            eprintln!(
+                "skipping: no real-assembly corpus (set QUARRY_BENCH_INPUTS / QUARRY_BENCH_NEWTONSOFT)"
+            );
+            return;
+        }
         let mut total = 0usize;
-        let mut found = 0usize;
-        for path in paths {
-            let bytes = match std::fs::read(path) {
-                Ok(bytes) => bytes,
-                Err(_) => continue,
-            };
-            found += 1;
+        let mut switches = 0usize;
+        for path in &paths {
+            let bytes = std::fs::read(path).unwrap();
             let assembly = crate::dotnet::parser::DotnetAssembly::parse(&bytes).unwrap();
             let mut decoded = 0usize;
             let mut instructions = 0usize;
@@ -859,22 +910,25 @@ mod tests {
                 }
                 let body = assembly
                     .method_body(&bytes, row)
-                    .unwrap_or_else(|e| panic!("{path} method {row}: {e}"));
+                    .unwrap_or_else(|e| panic!("{} method {row}: {e}", path.display()));
                 let mut out = String::new();
-                decode_method(&assembly, &body, &mut out)
-                    .unwrap_or_else(|e| panic!("{path} method {row} at RVA {rva:#x}: {e}"));
+                decode_method(&assembly, &body, &mut out).unwrap_or_else(|e| {
+                    panic!("{} method {row} at RVA {rva:#x}: {e}", path.display())
+                });
+                switches += out.matches("switch (").count();
                 instructions += out.lines().count();
                 decoded += 1;
             }
+            eprintln!(
+                "{}: decoded {decoded} method bodies, {instructions} instructions",
+                path.display()
+            );
             total += decoded;
-            println!("{path}: decoded {decoded} method bodies, {instructions} instructions");
-        }
-        if found == 0 {
-            // The corpus is optional machine-local input, like the sibling
-            // tests above; skip cleanly where it is not installed.
-            eprintln!("skipping: no real-assembly corpus on this machine");
-            return;
         }
         assert!(total > 1000, "expected a large corpus, decoded {total}");
+        assert!(
+            switches > 50,
+            "expected a switch-heavy corpus, decoded {switches} switches"
+        );
     }
 }
