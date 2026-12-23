@@ -567,7 +567,8 @@ fn resolve_callee(assembly: &DotnetAssembly, token: u32, mnemonic: &'static str)
             callee_kind: "typespec",
             callee_method_idx: NO_ROW,
             callee_memberref_idx: NO_ROW,
-            callee: format!("typespec[{}]", row - 1),
+            callee: crate::dotnet::signature::typespec_signature(assembly, row)
+                .unwrap_or_else(|_| format!("typespec[{row}]")),
         },
         _ => CallEdge {
             opcode: mnemonic,
@@ -687,7 +688,8 @@ fn resolve_token(assembly: &DotnetAssembly, token: u32) -> String {
             let namespace = cell_string(assembly, cells.get(2));
             full_name(&namespace, &name)
         }
-        0x1B if row > 0 => format!("typespec[{}]", row - 1),
+        0x1B if row > 0 => crate::dotnet::signature::typespec_signature(assembly, row)
+            .unwrap_or_else(|_| format!("typespec[{row}]")),
         0x11 if row > 0 => format!("sig[{}]", row - 1),
         0x06 if row > 0 => resolve_method(assembly, token),
         0x0A if row > 0 => resolve_method(assembly, token),
@@ -723,7 +725,8 @@ fn resolve_coded(assembly: &DotnetAssembly, cell: Option<&Cell>) -> String {
                     format!("[module: {}]", cell_string(assembly, cells.first()))
                 }
                 3 => format!("method[{}]", row + 1),
-                4 => format!("typespec[{}]", row + 1),
+                4 => crate::dotnet::signature::typespec_signature(assembly, row + 1)
+                    .unwrap_or_else(|_| format!("typespec[{}]", row + 1)),
                 other => format!("coded{other}[{index}]"),
             }
         }
@@ -878,6 +881,36 @@ mod tests {
             out.lines().count(),
             644,
             "instruction count differs from the ikdasm-verified stream"
+        );
+    }
+
+    /// A MemberRef whose Class is a TypeSpec must render the decoded type,
+    /// not a bare row reference. Ground truth from ikdasm:
+    /// Number::NumberToStringFormat calls ReadOnlySpan<char>::get_Length.
+    #[test]
+    fn decodes_typespec_class_in_memberrefs() {
+        let paths = corpus_assemblies();
+        let Some(path) = paths
+            .iter()
+            .find(|path| path.ends_with("mscorlib.dll"))
+            .cloned()
+        else {
+            eprintln!("skipping: no mscorlib corpus (set QUARRY_BENCH_INPUTS)");
+            return;
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        let assembly = crate::dotnet::parser::DotnetAssembly::parse(&bytes).unwrap();
+        let row = crate::dotnet::find_method(&assembly, "Number.NumberToStringFormat").unwrap();
+        let body = assembly.method_body(&bytes, row).unwrap();
+        let mut out = String::new();
+        decode_method(&assembly, &body, &mut out).unwrap();
+        assert!(
+            out.contains("valuetype System.ReadOnlySpan`1<char>::get_Length"),
+            "typespec class not decoded to its type name:\n{}",
+            out.lines()
+                .filter(|line| line.contains("IL_0140"))
+                .collect::<Vec<_>>()
+                .join("\n")
         );
     }
 

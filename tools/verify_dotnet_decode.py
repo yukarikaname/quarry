@@ -106,11 +106,12 @@ def compare(method_key: str, quarry_out: str, ikdasm_sections: list[str]) -> tup
                     notes.append(f"branch target differs at IL_{q[0]:04X}: {q[2]!r} vs {r[2]!r}")
         # Resolved names: quarry's token rendering must appear inside the
         # ikdasm signature (warn-only; the two formats legitimately differ).
+        # ikdasm quotes C# contextual keywords ('flags'); quarry does not.
         for q, r in zip(quarry, reference):
             if q[1] in ("call", "callvirt", "newobj", "ldfld", "ldsfld", "stfld", "stsfld",
                         "ldflda", "ldsflda", "ldftn", "ldvirtftn", "jmp"):
                 name = q[2].strip()
-                if name and name not in r[2]:
+                if name and name not in r[2].replace("'", ""):
                     status = "warn" if status == "ok" else status
                     notes.append(f"resolved name not found in ikdasm line at IL_{q[0]:04X}: {name!r}")
         break

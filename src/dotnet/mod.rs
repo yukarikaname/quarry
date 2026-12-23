@@ -423,7 +423,8 @@ fn resolve_extends(assembly: &DotnetAssembly, cell: Option<&Cell>) -> String {
                     let namespace = string_cell(assembly, cells.get(2));
                     full_name(&namespace, &name)
                 }
-                2 => format!("typespec[{row}]"),
+                2 => crate::dotnet::signature::typespec_signature(assembly, *index as usize)
+                    .unwrap_or_else(|_| format!("typespec[{index}]")),
                 _ => String::new(),
             }
         }

@@ -69,17 +69,50 @@ pub fn field_signature(assembly: &DotnetAssembly, blob: &[u8]) -> Result<String>
     s.type_name()
 }
 
+/// Decode a `TypeSpec.Signature` blob into its type name (ECMA-335
+/// II.23.2.6: the blob is a bare `Type` production). `row` is the 1-based
+/// TypeSpec row number — the basis every `typespec[N]` rendering uses.
+pub fn typespec_signature(assembly: &DotnetAssembly, row: usize) -> Result<String> {
+    typespec_signature_at(assembly, row, 1)
+}
+
+/// [`typespec_signature`] with the nesting depth already spent by the
+/// caller; nested TypeSpecs keep accumulating so corrupt chains terminate.
+fn typespec_signature_at(assembly: &DotnetAssembly, row: usize, depth: usize) -> Result<String> {
+    if row == 0 {
+        return err("typespec row 0 is out of range");
+    }
+    let Some(cells) = assembly.table(0x1B).get(row - 1) else {
+        return err(format!("typespec row {row} is out of range"));
+    };
+    let Some(Cell::Blob(index)) = cells.first() else {
+        return err(format!("typespec row {row} has no signature blob"));
+    };
+    let blob = assembly.blob(*index)?;
+    let mut s = Sig::new(blob, assembly);
+    s.depth = depth;
+    s.type_name()
+}
+
 /// A cursor over one signature blob with access to the owning assembly for
 /// resolving type references.
 struct Sig<'a> {
     bytes: &'a [u8],
     pos: usize,
     a: &'a DotnetAssembly,
+    /// Nested TypeSpec expansion depth; caps recursion on corrupt or
+    /// adversarial chains.
+    depth: usize,
 }
 
 impl<'a> Sig<'a> {
     fn new(bytes: &'a [u8], a: &'a DotnetAssembly) -> Self {
-        Self { bytes, pos: 0, a }
+        Self {
+            bytes,
+            pos: 0,
+            a,
+            depth: 0,
+        }
     }
 
     fn u8(&mut self) -> Result<u8> {
@@ -244,8 +277,13 @@ impl<'a> Sig<'a> {
             2 => {
                 if row == 0 {
                     Ok(format!("0x{raw:08X}"))
-                } else {
+                } else if self.depth >= 8 {
+                    // Typespec chains nested this deep are corrupt or
+                    // adversarial; stop expanding instead of recursing.
                     Ok(format!("typespec[{row}]"))
+                } else {
+                    Ok(typespec_signature_at(self.a, row, self.depth + 1)
+                        .unwrap_or_else(|_| format!("typespec[{row}]")))
                 }
             }
             _ => Ok(format!("0x{raw:08X}")),
